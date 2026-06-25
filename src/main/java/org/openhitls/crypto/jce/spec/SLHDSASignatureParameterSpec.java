@@ -18,6 +18,8 @@ package org.openhitls.crypto.jce.spec;
 import java.security.spec.AlgorithmParameterSpec;
 
 public class SLHDSASignatureParameterSpec implements AlgorithmParameterSpec{
+    private static final int MAX_CONTEXT_LENGTH = 255;
+
     private final boolean deterministic;
     private final boolean preHash;
     private final byte[] context;
@@ -25,6 +27,9 @@ public class SLHDSASignatureParameterSpec implements AlgorithmParameterSpec{
     public SLHDSASignatureParameterSpec(boolean deterministic, boolean preHash, byte[] context) {
         this.deterministic = deterministic;
         this.preHash = preHash;
+        if (context != null && context.length > MAX_CONTEXT_LENGTH) {
+            throw new IllegalArgumentException("SLH-DSA context must be at most 255 bytes");
+        }
         this.context = context != null ? context.clone() : null;
     }
 

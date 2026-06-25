@@ -36,6 +36,7 @@ import javax.crypto.spec.SecretKeySpec;
 
 import org.junit.Test;
 import org.openhitls.crypto.BaseTest;
+import org.openhitls.crypto.core.pqc.MLKEMImpl;
 import org.openhitls.crypto.jce.key.MLKEMCiphertextKey;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.spec.MLKEMGenParameterSpec;
@@ -261,6 +262,41 @@ public class MLKEMTest extends BaseTest {
             fail("Expected IllegalStateException for non-final ML-KEM phase");
         } catch (IllegalStateException expected) {
             // Expected.
+        }
+    }
+
+    @Test
+    public void testImportedKeysAreDefensivelyCopied() {
+        MLKEMImpl generated = new MLKEMImpl("ML-KEM-512");
+        MLKEMImpl importedPublic = null;
+        MLKEMImpl importedPrivate = null;
+        try {
+            byte[] encapKey = generated.getEK();
+            byte[] decapKey = generated.getDk();
+            byte[] expectedEncapKey = encapKey.clone();
+            byte[] expectedDecapKey = decapKey.clone();
+            importedPublic = new MLKEMImpl("ML-KEM-512", encapKey, null);
+            importedPrivate = new MLKEMImpl("ML-KEM-512", null, decapKey);
+
+            encapKey[0] ^= 1;
+            decapKey[0] ^= 1;
+            assertArrayEquals(expectedEncapKey, importedPublic.getEK());
+            assertArrayEquals(expectedDecapKey, importedPrivate.getDk());
+
+            byte[] returnedEncapKey = importedPublic.getEK();
+            returnedEncapKey[0] ^= 1;
+            assertArrayEquals(expectedEncapKey, importedPublic.getEK());
+
+            byte[][] encapsulation = importedPublic.encapsulate();
+            assertArrayEquals(encapsulation[1], importedPrivate.decapsulate(encapsulation[0]));
+        } finally {
+            generated.close();
+            if (importedPublic != null) {
+                importedPublic.close();
+            }
+            if (importedPrivate != null) {
+                importedPrivate.close();
+            }
         }
     }
 }

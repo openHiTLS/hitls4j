@@ -18,16 +18,29 @@ package org.openhitls.crypto.jce.spec;
 import java.security.spec.AlgorithmParameterSpec;
 
 public class MLDSASignatureParameterSpec implements AlgorithmParameterSpec {
+    private static final int MAX_CONTEXT_LENGTH = 255;
+
     private final boolean deterministic;  // CRYPT_CTRL_SET_DETERMINISTIC_FLAG
     private final boolean preHash;        // CRYPT_CTRL_SET_PREHASH_FLAG
+    private final boolean encodeFlag;     // CRYPT_CTRL_SET_MLDSA_ENCODE_FLAG
     private final boolean externalMuFlag; // CRYPT_CTRL_SET_MLDSA_MUMSG_FLAG
     private final byte[] context;         // Additional context
 
-    public MLDSASignatureParameterSpec(boolean deterministic, boolean preHash, boolean externalMuFlag, byte[] context) {
+    public MLDSASignatureParameterSpec(boolean deterministic, boolean preHash, boolean encodeFlag,
+                                       boolean externalMuFlag, byte[] context) {
         this.deterministic = deterministic;
         this.preHash = preHash;
+        this.encodeFlag = encodeFlag;
         this.externalMuFlag = externalMuFlag;
-        this.context = context != null ? context.clone() : null;
+        if (context != null && context.length > MAX_CONTEXT_LENGTH) {
+            throw new IllegalArgumentException("ML-DSA context must be at most 255 bytes");
+        }
+        this.context = context == null ? null : context.clone();
+    }
+
+    public MLDSASignatureParameterSpec(boolean deterministic, boolean preHash, boolean externalMuFlag,
+                                       byte[] context) {
+        this(deterministic, preHash, false, externalMuFlag, context);
     }
 
     public boolean isDeterministic() {
@@ -38,11 +51,15 @@ public class MLDSASignatureParameterSpec implements AlgorithmParameterSpec {
         return preHash;
     }
 
+    public boolean isEncodeFlag() {
+        return encodeFlag;
+    }
+
     public boolean isExternalMuFlag() {
         return externalMuFlag;
     }
 
     public byte[] getContext() {
-        return context != null ? context.clone() : null;
+        return context == null ? null : context.clone();
     }
 }

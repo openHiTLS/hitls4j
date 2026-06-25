@@ -60,6 +60,9 @@ static void secureZeroFree(void *ptr, size_t len) {
     }
 }
 
+#define JAVA_HASH_ALG_NONE 0
+#define JAVA_HASH_ALG_SM3 1
+
 static void throwException(JNIEnv *env, const char *exceptionClass, const char *message) {
     jclass cls = (*env)->FindClass(env, exceptionClass);
     if (cls != NULL) {
@@ -958,7 +961,7 @@ static bool isEcPkeyId(int keyId) {
 // Map Java hash algorithm constants to OpenHiTLS MD IDs
 static int getMdId(int hashAlg) {
     switch (hashAlg) {
-        case 1:  // HASH_ALG_SM3
+        case JAVA_HASH_ALG_SM3:  // HASH_ALG_SM3
             return CRYPT_MD_SM3;
         case 2:  // HASH_ALG_SHA1
             return CRYPT_MD_SHA1;
@@ -977,6 +980,10 @@ static int getMdId(int hashAlg) {
         default:
             return CRYPT_MD_SHA256; // Default to SHA256
     }
+}
+
+static int getMlSlhDsaMdId(int hashAlg) {
+    return hashAlg == JAVA_HASH_ALG_NONE ? CRYPT_MD_MAX : getMdId(hashAlg);
 }
 
 static CRYPT_EAL_PkeyCtx *newEcContextByCurveId(JNIEnv *env, int curveId, bool setDefaultSm2UserId) {
@@ -3980,7 +3987,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaSi
         return NULL;
     }
 
-    int mdId = getMdId(hashAlg);
+    int mdId = getMlSlhDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeySign(pkey, mdId, (uint8_t *)inputData, inputLen, signBuf, &signLen);
     (*env)->ReleaseByteArrayElements(env, data, inputData, JNI_ABORT);
     if (ret != CRYPT_SUCCESS) {
@@ -4020,7 +4027,7 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaVeri
         return JNI_FALSE;
     }
 
-    int mdId = getMdId(hashAlg);
+    int mdId = getMlSlhDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeyVerify(pkey, mdId, (uint8_t *)inputData, inputLen, (uint8_t *)signData, signLen);
 
     (*env)->ReleaseByteArrayElements(env, signature, signData, JNI_ABORT);
@@ -4716,7 +4723,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaS
     }
 
     // sign data
-    int mdId = getMdId(hashAlg);
+    int mdId = getMlSlhDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeySign(pkey, mdId, (uint8_t *)inputData, inputLen, signBuf, &signLen);
     (*env)->ReleaseByteArrayElements(env, data, inputData, JNI_ABORT);
     if (ret != CRYPT_SUCCESS) {
@@ -4757,7 +4764,7 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaVer
         return JNI_FALSE;
     }
 
-    int mdId = getMdId(hashAlg);
+    int mdId = getMlSlhDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeyVerify(pkey, mdId, (uint8_t *)inputData, inputLen, (uint8_t *)signData, signLen);
 
     (*env)->ReleaseByteArrayElements(env, signature, signData, JNI_ABORT);

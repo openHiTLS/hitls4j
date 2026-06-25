@@ -17,6 +17,7 @@ package org.openhitls.crypto.jce.pqc;
 
 import org.junit.Ignore;
 import org.junit.Test;
+import org.openhitls.crypto.core.pqc.McElieceImpl;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.spec.McElieceGenParameterSpec;
 import org.openhitls.crypto.jce.key.McElieceCiphertextKey;
@@ -117,6 +118,41 @@ public class McElieceTest {
             fail("Expected InvalidKeyException for non-McEliece key");
         } catch (java.security.InvalidKeyException expected) {
             // Expected.
+        }
+    }
+
+    @Test
+    public void testImportedKeysAreDefensivelyCopied() {
+        McElieceImpl generated = new McElieceImpl(PARAMETER_SETS[0]);
+        McElieceImpl importedPublic = null;
+        McElieceImpl importedPrivate = null;
+        try {
+            byte[] encapKey = generated.getEK();
+            byte[] decapKey = generated.getDk();
+            byte[] expectedEncapKey = encapKey.clone();
+            byte[] expectedDecapKey = decapKey.clone();
+            importedPublic = new McElieceImpl(PARAMETER_SETS[0], encapKey, null);
+            importedPrivate = new McElieceImpl(PARAMETER_SETS[0], null, decapKey);
+
+            encapKey[0] ^= 1;
+            decapKey[0] ^= 1;
+            assertArrayEquals(expectedEncapKey, importedPublic.getEK());
+            assertArrayEquals(expectedDecapKey, importedPrivate.getDk());
+
+            byte[] returnedEncapKey = importedPublic.getEK();
+            returnedEncapKey[0] ^= 1;
+            assertArrayEquals(expectedEncapKey, importedPublic.getEK());
+
+            byte[][] encapsulation = importedPublic.encapsulate();
+            assertArrayEquals(encapsulation[1], importedPrivate.decapsulate(encapsulation[0]));
+        } finally {
+            generated.close();
+            if (importedPublic != null) {
+                importedPublic.close();
+            }
+            if (importedPrivate != null) {
+                importedPrivate.close();
+            }
         }
     }
 }
