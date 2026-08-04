@@ -112,6 +112,46 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_hmacFree
 
 /*
  * Class:     org_openhitls_crypto_core_CryptoNative
+ * Method:    pbkdf2
+ * Signature: (Ljava/lang/String;[B[BII)[B
+ */
+JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_pbkdf2
+  (JNIEnv *, jclass, jstring, jbyteArray, jbyteArray, jint, jint);
+
+/*
+ * Class:     org_openhitls_crypto_core_CryptoNative
+ * Method:    drbgCreateContext
+ * Signature: (Ljava/lang/String;)J
+ */
+JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgCreateContext
+  (JNIEnv *, jclass, jstring);
+
+/*
+ * Class:     org_openhitls_crypto_core_CryptoNative
+ * Method:    drbgGenerate
+ * Signature: (J[B)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgGenerate
+  (JNIEnv *, jclass, jlong, jbyteArray);
+
+/*
+ * Class:     org_openhitls_crypto_core_CryptoNative
+ * Method:    drbgReseed
+ * Signature: (J[B)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgReseed
+  (JNIEnv *, jclass, jlong, jbyteArray);
+
+/*
+ * Class:     org_openhitls_crypto_core_CryptoNative
+ * Method:    drbgFreeContext
+ * Signature: (J)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgFreeContext
+  (JNIEnv *, jclass, jlong);
+
+/*
+ * Class:     org_openhitls_crypto_core_CryptoNative
  * Method:    ecdsaCreateContext
  * Signature: (Ljava/lang/String;)J
  */

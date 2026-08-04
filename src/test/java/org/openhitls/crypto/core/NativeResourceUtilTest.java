@@ -74,6 +74,22 @@ public class NativeResourceUtilTest {
         assertEquals(1, closeCount.get());
     }
 
+    @Test
+    public void testNativeOperationIsRejectedAfterClose() {
+        AtomicInteger closeCount = new AtomicInteger();
+        TestResource resource = new TestResource(closeCount);
+        resource.close();
+
+        try {
+            resource.use();
+            fail("Expected use after close to be rejected");
+        } catch (IllegalStateException expected) {
+            assertEquals("Native resource has been closed", expected.getMessage());
+        }
+
+        assertEquals(1, closeCount.get());
+    }
+
     private static final class TestResource extends NativeResource {
         private TestResource(AtomicInteger closeCount) {
             super(1L, ignored -> closeCount.incrementAndGet());
@@ -90,6 +106,10 @@ public class NativeResourceUtilTest {
                 closeCount.incrementAndGet();
                 throw closeFailure;
             });
+        }
+
+        private void use() {
+            requireOpenNativeContext();
         }
     }
 }

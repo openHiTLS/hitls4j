@@ -22,7 +22,9 @@ import java.security.Provider;
 import org.openhitls.crypto.jce.key.generator.ECKeyPairGenerator;
 import org.openhitls.crypto.jce.key.factory.ECKeyFactory;
 import org.openhitls.crypto.jce.cipher.SM2Cipher;
+import org.openhitls.crypto.jce.kdf.PBKDF2SecretKeyFactory;
 import org.openhitls.crypto.jce.key.generator.SymmetricCipherKeyGenerator;
+import org.openhitls.crypto.jce.random.DRBG;
 
 public final class HiTls4jProvider extends Provider {
     public static final String PROVIDER_NAME = "HITLS4J";
@@ -221,6 +223,41 @@ public final class HiTls4jProvider extends Provider {
         put("Alg.Alias.Mac.HMAC-SHA3-512", "HMACSHA3-512");
         put("Alg.Alias.Mac.HMAC-SM3", "HMACSM3");
 
+        // Register password-based key derivation algorithms
+        put("SecretKeyFactory.PBKDF2WithHmacSHA1", PBKDF2SecretKeyFactory.HmacSHA1.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA224", PBKDF2SecretKeyFactory.HmacSHA224.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA256", PBKDF2SecretKeyFactory.HmacSHA256.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA384", PBKDF2SecretKeyFactory.HmacSHA384.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA512", PBKDF2SecretKeyFactory.HmacSHA512.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA3-224", PBKDF2SecretKeyFactory.HmacSHA3_224.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA3-256", PBKDF2SecretKeyFactory.HmacSHA3_256.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA3-384", PBKDF2SecretKeyFactory.HmacSHA3_384.class.getName());
+        put("SecretKeyFactory.PBKDF2WithHmacSHA3-512", PBKDF2SecretKeyFactory.HmacSHA3_512.class.getName());
+
+        // Register the standard JCA DRBG name and provider-specific mechanism variants.
+        registerSecureRandom("DRBG", DRBG.class);
+        registerSecureRandom("HASH-DRBG-SHA-1", DRBG.HashSHA1.class);
+        registerSecureRandom("HASH-DRBG-SHA-224", DRBG.HashSHA224.class);
+        registerSecureRandom("HASH-DRBG-SHA-256", DRBG.HashSHA256.class);
+        registerSecureRandom("HASH-DRBG-SHA-384", DRBG.HashSHA384.class);
+        registerSecureRandom("HASH-DRBG-SHA-512", DRBG.HashSHA512.class);
+        registerSecureRandom("HASH-DRBG-SM3", DRBG.HashSM3.class);
+        registerSecureRandom("CTR-DRBG-AES-128", DRBG.CtrAES128.class);
+        registerSecureRandom("CTR-DRBG-AES-192", DRBG.CtrAES192.class);
+        registerSecureRandom("CTR-DRBG-AES-256", DRBG.CtrAES256.class);
+        registerSecureRandom("CTR-DRBG-SM4", DRBG.CtrSM4.class);
+        put("Alg.Alias.SecureRandom.Hash_DRBG", "DRBG");
+        put("Alg.Alias.SecureRandom.Hash_DRBG-SHA-1", "HASH-DRBG-SHA-1");
+        put("Alg.Alias.SecureRandom.Hash_DRBG-SHA-224", "HASH-DRBG-SHA-224");
+        put("Alg.Alias.SecureRandom.Hash_DRBG-SHA-256", "HASH-DRBG-SHA-256");
+        put("Alg.Alias.SecureRandom.Hash_DRBG-SHA-384", "HASH-DRBG-SHA-384");
+        put("Alg.Alias.SecureRandom.Hash_DRBG-SHA-512", "HASH-DRBG-SHA-512");
+        put("Alg.Alias.SecureRandom.Hash_DRBG-SM3", "HASH-DRBG-SM3");
+        put("Alg.Alias.SecureRandom.CTR_DRBG-AES-128", "CTR-DRBG-AES-128");
+        put("Alg.Alias.SecureRandom.CTR_DRBG-AES-192", "CTR-DRBG-AES-192");
+        put("Alg.Alias.SecureRandom.CTR_DRBG-AES-256", "CTR-DRBG-AES-256");
+        put("Alg.Alias.SecureRandom.CTR_DRBG-SM4", "CTR-DRBG-SM4");
+
         // Register SM4 key generator
         put("KeyGenerator.AES", SymmetricCipherKeyGenerator.class.getName());
 
@@ -292,5 +329,10 @@ public final class HiTls4jProvider extends Provider {
         put("Alg.Alias.KeyPairGenerator.XMSS^MT", "XMSSMT");
         put("Alg.Alias.KeyFactory.XMSS^MT", "XMSSMT");
         put("Alg.Alias.AlgorithmParameters.XMSS^MT", "XMSSMT");
+    }
+
+    private void registerSecureRandom(String algorithm, Class<? extends DRBG> implementation) {
+        put("SecureRandom." + algorithm, implementation.getName());
+        put("SecureRandom." + algorithm + " ThreadSafe", "true");
     }
 }
