@@ -26,6 +26,10 @@ HiTLS4J provides the following cryptographic functionalities:
 ### Message Authentication Codes (MACs)
 - **HMAC**: With all supported hash algorithms (SHA family, SHA3 family, SM3)
 
+### Deterministic Random Bit Generators
+- **Hash_DRBG**: SHA-1, SHA-224, SHA-256, SHA-384, SHA-512, and SM3
+- **CTR_DRBG with derivation function**: AES-128, AES-192, AES-256, and SM4
+
 ### Digital Signatures
 - **RSA**: With SHA-224, SHA-256, SHA-384, SHA-512, and SM3 hash algorithms
 - **RSA-PSS**: Probabilistic Signature Scheme with various hash algorithms
@@ -288,6 +292,63 @@ byte[] data = "Hello, world!".getBytes();
 byte[] hmac = mac.doFinal(data);
 ```
 
+### Using PBKDF2
+
+```java
+import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import org.openhitls.crypto.jce.provider.HiTls4jProvider;
+
+char[] password = "password".toCharArray();
+byte[] salt = new byte[16];
+new SecureRandom().nextBytes(salt);
+PBEKeySpec keySpec = new PBEKeySpec(password, salt, 100_000, 256);
+SecretKey key = null;
+byte[] derivedKey = null;
+try {
+    SecretKeyFactory factory = SecretKeyFactory.getInstance(
+            "PBKDF2WithHmacSHA256", HiTls4jProvider.PROVIDER_NAME);
+    key = factory.generateSecret(keySpec);
+    derivedKey = key.getEncoded();
+    // Use derivedKey.
+} finally {
+    if (derivedKey != null) {
+        Arrays.fill(derivedKey, (byte) 0);
+    }
+    keySpec.clearPassword();
+    Arrays.fill(password, '\0');
+    if (key != null) {
+        key.destroy();
+    }
+}
+```
+
+### Using DRBG
+
+```java
+import java.security.SecureRandom;
+import org.openhitls.crypto.jce.provider.HiTls4jProvider;
+
+// The standard JCA name selects Hash_DRBG with SHA-256.
+SecureRandom random = SecureRandom.getInstance(
+        "DRBG", HiTls4jProvider.PROVIDER_NAME);
+byte[] nonce = new byte[32];
+random.nextBytes(nonce);
+
+// Provider-specific names select an explicit openHiTLS DRBG mechanism.
+SecureRandom sm4Drbg = SecureRandom.getInstance(
+        "CTR-DRBG-SM4", HiTls4jProvider.PROVIDER_NAME);
+byte[] keyMaterial = sm4Drbg.generateSeed(32);
+```
+
+HiTLS4J targets Java 8, so it implements the Java 8 `SecureRandomSpi`
+contract. The standard `DRBG` service name introduced by later JCA standard-name
+specifications is supported, while the Java 9 `DrbgParameters` overloads are not
+part of the Java 8 API. Explicit mechanism names are HiTLS4J provider extensions.
+
 ### Using RSA Signatures
 
 ```java
@@ -466,6 +527,18 @@ byte[] receiverSharedKey = kaReceiver.generateSecret();
 - `HMACSHA224`, `HMACSHA256`, `HMACSHA384`, `HMACSHA512`
 - `HMACSHA3-224`, `HMACSHA3-256`, `HMACSHA3-384`, `HMACSHA3-512`
 - `HMACSM3`
+
+### Password-Based Key Derivation Algorithms
+- `PBKDF2WithHmacSHA1`
+- `PBKDF2WithHmacSHA224`, `PBKDF2WithHmacSHA256`, `PBKDF2WithHmacSHA384`, `PBKDF2WithHmacSHA512`
+- `PBKDF2WithHmacSHA3-224`, `PBKDF2WithHmacSHA3-256`, `PBKDF2WithHmacSHA3-384`, `PBKDF2WithHmacSHA3-512`
+
+### Secure Random Algorithms
+- `DRBG` (Hash_DRBG with SHA-256)
+- `HASH-DRBG-SHA-1`, `HASH-DRBG-SHA-224`, `HASH-DRBG-SHA-256`, `HASH-DRBG-SHA-384`, `HASH-DRBG-SHA-512`
+- `HASH-DRBG-SM3`
+- `CTR-DRBG-AES-128`, `CTR-DRBG-AES-192`, `CTR-DRBG-AES-256` (derivation function enabled)
+- `CTR-DRBG-SM4` (derivation function enabled)
 
 ### Signature Algorithms
 - `SHA1withRSA`, `SHA224withRSA`, `SHA256withRSA`, `SHA384withRSA`, `SHA512withRSA`, `SM3withRSA`

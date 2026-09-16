@@ -31,6 +31,16 @@ public class CryptoNative {
     public static native int hmacGetMacLength(long contextPtr);
     public static native void hmacFree(long contextPtr);
 
+    // PBKDF2 native method
+    public static native byte[] pbkdf2(String prfAlgorithm, byte[] password, byte[] salt,
+                                       int iterationCount, int keyLength);
+
+    // DRBG native methods
+    public static native long drbgCreateContext(String algorithm);
+    public static native void drbgGenerate(long contextPtr, byte[] output);
+    public static native void drbgReseed(long contextPtr, byte[] additionalInput);
+    public static native void drbgFreeContext(long contextPtr);
+
     // ECDSA native methods
     public static native long ecdsaCreateContext(String curveName);
     public static native void ecdsaFreeContext(long nativeRef);

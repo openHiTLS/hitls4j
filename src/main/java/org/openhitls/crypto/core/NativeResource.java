@@ -30,6 +30,18 @@ public abstract class NativeResource implements AutoCloseable {
         this.freeCallback = freeCallback;
     }
 
+    /**
+     * Returns the native context after verifying that the resource is still open.
+     * Subclasses must provide any locking needed to keep close() from racing with
+     * the native operation that follows this check.
+     */
+    protected final synchronized long requireOpenNativeContext() {
+        if (closed) {
+            throw new IllegalStateException("Native resource has been closed");
+        }
+        return nativeContext;
+    }
+
     @Override
     public synchronized void close() {
         if (closed) {

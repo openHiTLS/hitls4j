@@ -28,6 +28,7 @@
 #include <crypto/crypt_eal_codecs.h>
 #include <crypto/crypt_eal_pkey.h>
 #include <crypto/crypt_eal_cipher.h>
+#include <crypto/crypt_eal_kdf.h>
 #include <crypto/crypt_eal_mac.h>
 #include <crypto/crypt_eal_md.h>
 #include <crypto/crypt_eal_rand.h>
@@ -684,6 +685,217 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_hmacFree
   (JNIEnv *env, jclass cls, jlong contextPtr) {
     if (contextPtr != 0) {
         CRYPT_EAL_MacFreeCtx((CRYPT_EAL_MacCtx *)contextPtr);
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_pbkdf2
+  (JNIEnv *env, jclass cls, jstring jprfAlgorithm, jbyteArray password, jbyteArray salt,
+   jint iterationCount, jint keyLength) {
+    (void)cls;
+    if (jprfAlgorithm == NULL || password == NULL || salt == NULL) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "PBKDF2 algorithm, password, and salt are required");
+        return NULL;
+    }
+    if (iterationCount <= 0 || keyLength <= 0) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION,
+            "PBKDF2 iteration count and key length must be positive");
+        return NULL;
+    }
+
+    const char *prfAlgorithm = (*env)->GetStringUTFChars(env, jprfAlgorithm, NULL);
+    if (prfAlgorithm == NULL) {
+        return NULL;
+    }
+    int macIdValue = getHmacAlgorithmId(prfAlgorithm);
+    (*env)->ReleaseStringUTFChars(env, jprfAlgorithm, prfAlgorithm);
+    if (macIdValue == -1) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Unsupported PBKDF2 PRF algorithm");
+        return NULL;
+    }
+
+    JByteArrayRef passwordRef = {0};
+    JByteArrayRef saltRef = {0};
+    CRYPT_EAL_KdfCtx *ctx = NULL;
+    uint8_t *derivedKey = NULL;
+    jbyteArray result = NULL;
+    int32_t ret = CRYPT_SUCCESS;
+
+    if (!getByteArrayRef(env, password, &passwordRef, "Failed to get PBKDF2 password bytes", true) ||
+            !getByteArrayRef(env, salt, &saltRef, "Failed to get PBKDF2 salt bytes", true)) {
+        goto CLEANUP;
+    }
+
+    ctx = CRYPT_EAL_ProviderKdfNewCtx(g_libCtx, CRYPT_KDF_PBKDF2, g_providerAttr);
+    if (ctx == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, "Failed to create PBKDF2 context");
+        goto CLEANUP;
+    }
+
+    derivedKey = malloc((size_t)keyLength);
+    if (derivedKey == NULL) {
+        throwException(env, OUT_OF_MEMORY_ERROR, "Failed to allocate PBKDF2 output buffer");
+        goto CLEANUP;
+    }
+
+    uint32_t macId = (uint32_t)macIdValue;
+    uint32_t iterations = (uint32_t)iterationCount;
+    BSL_Param params[5] = {
+        {CRYPT_PARAM_KDF_MAC_ID, BSL_PARAM_TYPE_UINT32, &macId, sizeof(macId), 0},
+        {CRYPT_PARAM_KDF_PASSWORD, BSL_PARAM_TYPE_OCTETS, passwordRef.bytes, passwordRef.len, 0},
+        {CRYPT_PARAM_KDF_SALT, BSL_PARAM_TYPE_OCTETS, saltRef.bytes, saltRef.len, 0},
+        {CRYPT_PARAM_KDF_ITER, BSL_PARAM_TYPE_UINT32, &iterations, sizeof(iterations), 0},
+        BSL_PARAM_END
+    };
+    ret = CRYPT_EAL_KdfSetParam(ctx, params);
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to set PBKDF2 parameters", ret);
+        goto CLEANUP;
+    }
+
+    ret = CRYPT_EAL_KdfDerive(ctx, derivedKey, (uint32_t)keyLength);
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to derive PBKDF2 key", ret);
+        goto CLEANUP;
+    }
+    result = newByteArrayFromData(env, derivedKey, (uint32_t)keyLength);
+
+CLEANUP:
+    secureZeroFree(derivedKey, (size_t)keyLength);
+    CRYPT_EAL_KdfFreeCtx(ctx);
+    releaseByteArrayRef(env, &saltRef, false);
+    releaseByteArrayRef(env, &passwordRef, true);
+    return result;
+}
+
+static bool getDrbgAlgorithm(const char *algorithm, CRYPT_RAND_AlgId *algorithmId) {
+    if (strcasecmp(algorithm, "HASH-DRBG-SHA-1") == 0) {
+        *algorithmId = CRYPT_RAND_SHA1;
+    } else if (strcasecmp(algorithm, "HASH-DRBG-SHA-224") == 0) {
+        *algorithmId = CRYPT_RAND_SHA224;
+    } else if (strcasecmp(algorithm, "HASH-DRBG-SHA-256") == 0) {
+        *algorithmId = CRYPT_RAND_SHA256;
+    } else if (strcasecmp(algorithm, "HASH-DRBG-SHA-384") == 0) {
+        *algorithmId = CRYPT_RAND_SHA384;
+    } else if (strcasecmp(algorithm, "HASH-DRBG-SHA-512") == 0) {
+        *algorithmId = CRYPT_RAND_SHA512;
+    } else if (strcasecmp(algorithm, "HASH-DRBG-SM3") == 0) {
+        *algorithmId = CRYPT_RAND_SM3;
+    } else if (strcasecmp(algorithm, "CTR-DRBG-AES-128") == 0) {
+        *algorithmId = CRYPT_RAND_AES128_CTR_DF;
+    } else if (strcasecmp(algorithm, "CTR-DRBG-AES-192") == 0) {
+        *algorithmId = CRYPT_RAND_AES192_CTR_DF;
+    } else if (strcasecmp(algorithm, "CTR-DRBG-AES-256") == 0) {
+        *algorithmId = CRYPT_RAND_AES256_CTR_DF;
+    } else if (strcasecmp(algorithm, "CTR-DRBG-SM4") == 0) {
+        *algorithmId = CRYPT_RAND_SM4_CTR_DF;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgCreateContext
+  (JNIEnv *env, jclass cls, jstring jalgorithm) {
+    (void)cls;
+    if (jalgorithm == NULL) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "DRBG algorithm cannot be null");
+        return 0;
+    }
+
+    const char *algorithm = (*env)->GetStringUTFChars(env, jalgorithm, NULL);
+    if (algorithm == NULL) {
+        return 0;
+    }
+
+    CRYPT_RAND_AlgId algorithmId;
+    bool supported = getDrbgAlgorithm(algorithm, &algorithmId);
+    (*env)->ReleaseStringUTFChars(env, jalgorithm, algorithm);
+    if (!supported || !CRYPT_EAL_RandIsValidAlgId(algorithmId)) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Unsupported DRBG algorithm");
+        return 0;
+    }
+
+    CRYPT_EAL_RndCtx *nativeCtx = CRYPT_EAL_ProviderDrbgNewCtx(
+        g_libCtx, algorithmId, g_providerAttr, NULL);
+    if (nativeCtx == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, "Failed to create DRBG context");
+        return 0;
+    }
+
+    int32_t ret = CRYPT_EAL_DrbgInstantiate(nativeCtx, NULL, 0);
+    if (ret != CRYPT_SUCCESS) {
+        CRYPT_EAL_DrbgDeinit(nativeCtx);
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to instantiate DRBG", ret);
+        return 0;
+    }
+
+    return (jlong)nativeCtx;
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgGenerate
+  (JNIEnv *env, jclass cls, jlong contextPtr, jbyteArray output) {
+    (void)cls;
+    CRYPT_EAL_RndCtx *context = (CRYPT_EAL_RndCtx *)contextPtr;
+    if (context == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, "DRBG context is null");
+        return;
+    }
+    if (output == NULL) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "DRBG output cannot be null");
+        return;
+    }
+
+    jsize outputLength = (*env)->GetArrayLength(env, output);
+    if (outputLength == 0) {
+        return;
+    }
+    jbyte *outputBytes = (*env)->GetByteArrayElements(env, output, NULL);
+    if (outputBytes == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, "Failed to access DRBG output");
+        return;
+    }
+
+    int32_t ret = CRYPT_EAL_Drbgbytes(context, (uint8_t *)outputBytes, (uint32_t)outputLength);
+
+    (*env)->ReleaseByteArrayElements(env, output, outputBytes, 0);
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to generate DRBG output", ret);
+    }
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgReseed
+  (JNIEnv *env, jclass cls, jlong contextPtr, jbyteArray additionalInput) {
+    (void)cls;
+    CRYPT_EAL_RndCtx *context = (CRYPT_EAL_RndCtx *)contextPtr;
+    if (context == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, "DRBG context is null");
+        return;
+    }
+
+    JByteArrayRef inputRef = {0};
+    if (!getByteArrayRef(env, additionalInput, &inputRef,
+            "DRBG additional input cannot be null", true)) {
+        return;
+    }
+
+    int32_t ret;
+    if (inputRef.len == 0) {
+        ret = CRYPT_EAL_DrbgSeed(context);
+    } else {
+        ret = CRYPT_EAL_DrbgSeedWithAdin(context, (uint8_t *)inputRef.bytes, inputRef.len);
+    }
+    releaseByteArrayRef(env, &inputRef, true);
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to reseed DRBG", ret);
+    }
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_drbgFreeContext
+  (JNIEnv *env, jclass cls, jlong contextPtr) {
+    (void)env;
+    (void)cls;
+    if (contextPtr != 0) {
+        CRYPT_EAL_DrbgDeinit((CRYPT_EAL_RndCtx *)contextPtr);
     }
 }
 

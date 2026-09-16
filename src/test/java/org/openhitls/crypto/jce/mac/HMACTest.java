@@ -35,7 +35,7 @@ import static org.junit.Assert.fail;
 
 public class HMACTest extends BaseTest {
     private static final String[] HMAC_ALGORITHMS = {
-        "HMACSHA1", "HMACSHA224", "HMACSHA256", "HMACSHA384", "HMACSHA512", 
+        "HMACSHA1", "HMACSHA224", "HMACSHA256", "HMACSHA384", "HMACSHA512",
         "HMACSHA3-224", "HMACSHA3-256", "HMACSHA3-384", "HMACSHA3-512", "HMACSM3"
     };
 
