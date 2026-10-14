@@ -5865,52 +5865,27 @@ static jobjectArray hbsNewByteArrayPair(JNIEnv *env, jbyteArray first, jbyteArra
     return result;
 }
 
-static int configureHssLmsCtx(CRYPT_EAL_PkeyCtx *pkey, uint32_t levels,
-    const uint32_t *lmsTypes, const uint32_t *otsTypes) {
-    static const int32_t lmsKeys[] = {
-        CRYPT_PARAM_HSS_LEVEL1_LMS_TYPE,
-        CRYPT_PARAM_HSS_LEVEL2_LMS_TYPE,
-        CRYPT_PARAM_HSS_LEVEL3_LMS_TYPE
-    };
-    static const int32_t otsKeys[] = {
-        CRYPT_PARAM_HSS_LEVEL1_OTS_TYPE,
-        CRYPT_PARAM_HSS_LEVEL2_OTS_TYPE,
-        CRYPT_PARAM_HSS_LEVEL3_OTS_TYPE
-    };
-    if (levels < 1 || levels > 3) {
-        return CRYPT_INVALID_ARG;
-    }
+#define HBS_LMS_PUBLIC_KEY_LEN 56u
 
-    BSL_Param params[8] = {0};
-    size_t pos = 0;
-    params[pos++] = (BSL_Param){CRYPT_PARAM_HSS_LEVEL, BSL_PARAM_TYPE_UINT32, &levels, sizeof(levels), 0};
-    for (uint32_t i = 0; i < levels; i++) {
-        params[pos++] = (BSL_Param){lmsKeys[i], BSL_PARAM_TYPE_UINT32, (void *)&lmsTypes[i], sizeof(lmsTypes[i]), 0};
-        params[pos++] = (BSL_Param){otsKeys[i], BSL_PARAM_TYPE_UINT32, (void *)&otsTypes[i], sizeof(otsTypes[i]), 0};
-    }
-    return CRYPT_EAL_PkeyCtrl(pkey, CRYPT_CTRL_HSS_SET_PARAM, params, 0);
-}
-
-static CRYPT_EAL_PkeyCtx *createHssLmsContext(JNIEnv *env, uint32_t levels,
-    const uint32_t *lmsTypes, const uint32_t *otsTypes) {
+static CRYPT_EAL_PkeyCtx *createHssLmsContext(JNIEnv *env) {
     CRYPT_EAL_PkeyCtx *pkey = CRYPT_EAL_PkeyNewCtx(CRYPT_PKEY_HSS_LMS);
     if (pkey == NULL) {
         throwException(env, ILLEGAL_STATE_EXCEPTION, "Failed to create HSS_LMS context");
-        return NULL;
-    }
-    int ret = configureHssLmsCtx(pkey, levels, lmsTypes, otsTypes);
-    if (ret != CRYPT_SUCCESS) {
-        CRYPT_EAL_PkeyFreeCtx(pkey);
-        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to configure HSS_LMS context", ret);
-        return NULL;
     }
     return pkey;
 }
 
-static int setHssLmsPublicKey(CRYPT_EAL_PkeyCtx *pkey, const uint8_t *publicKey, uint32_t publicKeyLen) {
-    BSL_Param keyParam[2] = {0};
+static int setHssLmsPublicKey(CRYPT_EAL_PkeyCtx *pkey, const uint8_t *publicKey,
+    uint32_t publicKeyLen, uint32_t levels) {
+    if (publicKeyLen != HBS_LMS_PUBLIC_KEY_LEN) {
+        return CRYPT_HSS_INVALID_KEY_LEN;
+    }
+    /* The new API takes the 56-byte LMS key and a separate HSS level count. */
+    BSL_Param keyParam[3] = {0};
     BSL_PARAM_InitValue(&keyParam[0], CRYPT_PARAM_HSS_PUBKEY, BSL_PARAM_TYPE_OCTETS,
         (void *)publicKey, publicKeyLen);
+    BSL_PARAM_InitValue(&keyParam[1], CRYPT_PARAM_HSS_LEVEL, BSL_PARAM_TYPE_UINT32,
+        &levels, sizeof(levels));
     return CRYPT_EAL_PkeySetPubEx(pkey, keyParam);
 }
 
@@ -5919,7 +5894,11 @@ static int setHssLmsPublicKeyFromArray(JNIEnv *env, CRYPT_EAL_PkeyCtx *pkey, jby
     if (!getByteArrayRef(env, publicKey, &keyRef, "Failed to get HSS public key bytes", true)) {
         return -1;
     }
-    int ret = setHssLmsPublicKey(pkey, (const uint8_t *)keyRef.bytes, keyRef.len);
+    int ret = CRYPT_HSS_INVALID_KEY_LEN;
+    if (keyRef.len == 4 + HBS_LMS_PUBLIC_KEY_LEN) {
+        const uint8_t *bytes = (const uint8_t *)keyRef.bytes;
+        ret = setHssLmsPublicKey(pkey, bytes + 4, keyRef.len - 4, getUint32Be(bytes));
+    }
     releaseByteArrayRef(env, &keyRef, false);
     return ret;
 }
@@ -5984,6 +5963,10 @@ static int readHssTypeArray(JNIEnv *env, jobjectArray names, uint32_t *types, bo
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_CryptoNative_lmsCreateContext
   (JNIEnv *env, jclass cls, jstring jlmsType, jstring jotsType) {
     (void)cls;
+    if (jlmsType == NULL || jotsType == NULL) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "LMS parameters cannot be null");
+        return 0;
+    }
     const char *lmsTypeName = (*env)->GetStringUTFChars(env, jlmsType, NULL);
     const char *otsTypeName = (*env)->GetStringUTFChars(env, jotsType, NULL);
     if (lmsTypeName == NULL || otsTypeName == NULL) {
@@ -6000,9 +5983,7 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_CryptoNative_lmsCreateCon
         throwException(env, NO_SUCH_ALGORITHM_EXCEPTION, "Unsupported LMS parameter set");
         return 0;
     }
-    uint32_t lmsTypes[1] = {(uint32_t)lmsType};
-    uint32_t otsTypes[1] = {(uint32_t)otsType};
-    return (jlong)createHssLmsContext(env, 1, lmsTypes, otsTypes);
+    return (jlong)createHssLmsContext(env);
 }
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_lmsSetPublicKey
@@ -6012,17 +5993,8 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_lmsSetPublicK
     if (!getByteArrayRef(env, publicKey, &keyRef, "Failed to get LMS public key bytes", true)) {
         return;
     }
-    uint32_t wrappedLen = keyRef.len + 4;
-    uint8_t *wrapped = malloc(wrappedLen);
-    if (wrapped == NULL) {
-        releaseByteArrayRef(env, &keyRef, false);
-        throwException(env, OUT_OF_MEMORY_ERROR, "Failed to allocate LMS public key wrapper");
-        return;
-    }
-    putUint32Be(wrapped, 1);
-    memcpy(wrapped + 4, keyRef.bytes, keyRef.len);
-    int ret = setHssLmsPublicKey((CRYPT_EAL_PkeyCtx *)nativeRef, wrapped, wrappedLen);
-    free(wrapped);
+    int ret = setHssLmsPublicKey((CRYPT_EAL_PkeyCtx *)nativeRef,
+        (const uint8_t *)keyRef.bytes, keyRef.len, 1);
     releaseByteArrayRef(env, &keyRef, false);
     if (ret != CRYPT_SUCCESS) {
         throwExceptionWithError(env, INVALID_KEY_EXCEPTION, "Failed to set LMS public key", ret);
@@ -6085,7 +6057,7 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_CryptoNative_hssCreateCon
         throwException(env, INVALID_ALGORITHM_PARAMETER_EXCEPTION, "HSS LMS and OTS parameter counts differ");
         return 0;
     }
-    return (jlong)createHssLmsContext(env, (uint32_t)levels, lmsTypes, otsTypes);
+    return (jlong)createHssLmsContext(env);
 }
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_hssSetPublicKey
