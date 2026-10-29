@@ -33,6 +33,6 @@ public class AESCipher extends AbstractBlockCipher {
     
     @Override
     public String[] getSupportedModes() {
-        return new String[]{"ECB", "CBC", "CTR", "GCM"};
+        return new String[]{"ECB", "CBC", "CTR", "CFB", "OFB", "GCM"};
     }
 }

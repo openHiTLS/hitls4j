@@ -37,6 +37,8 @@ import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAKeyGenParameterSpec;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.PSSParameterSpec;
 import java.security.spec.RSAPrivateCrtKeySpec;
 import java.security.spec.RSAPrivateKeySpec;
 import java.security.spec.RSAPublicKeySpec;
@@ -55,6 +57,40 @@ public class RSATest {
     @BeforeClass
     public static void setUp() {
         Security.addProvider(new HiTls4jProvider());
+    }
+
+    @Test
+    public void testSha1PssRegistrationInteroperatesWithJdk() throws Exception {
+        KeyPair keyPair = generateKeyPair();
+        byte[] message = "SHA-1 PSS provider registration".getBytes(StandardCharsets.UTF_8);
+        HiTls4jProvider provider = new HiTls4jProvider();
+        for (int saltLength : new int[] {0, 20}) {
+            Signature hitls = Signature.getInstance("SHA1withRSA/PSS", provider);
+            hitls.setParameter(new RSAPadding.PSSParameterSpec("SHA1", "SHA1", saltLength, 1));
+            Signature reference = Signature.getInstance("RSASSA-PSS", "SunRsaSign");
+            reference.setParameter(new PSSParameterSpec("SHA-1", "MGF1",
+                    MGF1ParameterSpec.SHA1, saltLength, 1));
+
+            hitls.initSign(keyPair.getPrivate());
+            hitls.update(message);
+            byte[] signature = hitls.sign();
+            reference.initVerify(keyPair.getPublic());
+            reference.update(message);
+            assertTrue("JDK must verify hitls4j SHA-1 PSS", reference.verify(signature));
+
+            reference.initSign(keyPair.getPrivate());
+            reference.update(message);
+            byte[] referenceSignature = reference.sign();
+            hitls.initVerify(keyPair.getPublic());
+            hitls.update(message);
+            assertTrue("hitls4j must verify JDK SHA-1 PSS", hitls.verify(referenceSignature));
+
+            byte[] changedMessage = message.clone();
+            changedMessage[0] ^= 1;
+            hitls.initVerify(keyPair.getPublic());
+            hitls.update(changedMessage);
+            assertFalse("Changed message must be rejected", hitls.verify(referenceSignature));
+        }
     }
 
     @Test
