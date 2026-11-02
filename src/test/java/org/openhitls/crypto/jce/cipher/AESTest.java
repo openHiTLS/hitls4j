@@ -52,6 +52,25 @@ public class AESTest extends BaseTest {
     }
 
     @Test
+    public void testAesCfb128KnownAnswerVector() throws Exception {
+        // SP 800-38A: two blocks distinguish CFB128 from OFB feedback.
+        assertCipherVector("AES/CFB/NoPadding",
+                "2b7e151628aed2a6abf7158809cf4f3c",
+                "000102030405060708090a0b0c0d0e0f",
+                "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51",
+                "3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3a93fcde3cdad9f1ce58b");
+    }
+
+    @Test
+    public void testAesOfbKnownAnswerVector() throws Exception {
+        assertCipherVector("AES/OFB/NoPadding",
+                "2b7e151628aed2a6abf7158809cf4f3c",
+                "000102030405060708090a0b0c0d0e0f",
+                "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51",
+                "3b3fd92eb72dad20333449f8e83cfb4a7789508d16918f03f53c52dac54ed825");
+    }
+
+    @Test
     public void testAesKnownAnswerVectors() throws Exception {
         assertCipherVector(
                 "AES/ECB/NOPADDING",

@@ -66,7 +66,7 @@ public final class HiTls4jProvider extends Provider {
         put("Cipher.SM4 SupportedModes", "ECB|CBC|CTR|GCM|CFB|OFB|XTS");
         put("Cipher.SM4 SupportedPaddings", "NOPADDING|PKCS5PADDING|PKCS7PADDING|ZEROSPADDING|ISO7816PADDING|X923PADDING");
         put("Cipher.AES", AESCipherImpl.class.getName());
-        put("Cipher.AES SupportedModes", "ECB|CBC|CTR|GCM");
+        put("Cipher.AES SupportedModes", "ECB|CBC|CTR|CFB|OFB|GCM");
         put("Cipher.AES SupportedPaddings", "NOPADDING|PKCS5PADDING|PKCS7PADDING|ZEROSPADDING|ISO7816PADDING|X923PADDING");
 
         // Register RSA cipher
@@ -109,6 +109,7 @@ public final class HiTls4jProvider extends Provider {
         put("Alg.Alias.Signature.1.2.840.113549.1.1.13", "SHA512withRSA");
 
         // RSA PSS Signatures
+        put("Signature.SHA1withRSA/PSS", "org.openhitls.crypto.jce.signer.RSASigner$SHA1withRSAPSS");
         put("Signature.SHA224withRSA/PSS", "org.openhitls.crypto.jce.signer.RSASigner$SHA224withRSAPSS");
         put("Signature.SHA256withRSA/PSS", "org.openhitls.crypto.jce.signer.RSASigner$SHA256withRSAPSS");
         put("Signature.SHA384withRSA/PSS", "org.openhitls.crypto.jce.signer.RSASigner$SHA384withRSAPSS");
@@ -125,61 +126,8 @@ public final class HiTls4jProvider extends Provider {
         put("KeyPairGenerator.ECDSA", ECKeyPairGenerator.ECDSA.class.getName());
         put("KeyFactory.ECDSA", ECKeyFactory.ECDSA.class.getName());
 
-        // Register specific transformations
-        // ECB mode
-        put("Cipher.AES/ECB/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/ECB/NOPADDING");
-        put("Cipher.AES/ECB/PKCS5PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/ECB/PKCS5PADDING");
-        put("Cipher.AES/ECB/PKCS7PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/ECB/PKCS7PADDING");
-        put("Cipher.AES/ECB/ZEROSPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/ECB/ZEROSPADDING");
-        put("Cipher.AES/ECB/ISO7816PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/ECB/ISO7816PADDING");
-        put("Cipher.AES/ECB/X923PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/ECB/X923PADDING");
-
-        // CBC mode
-        put("Cipher.AES/CBC/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CBC/NOPADDING");
-        put("Cipher.AES/CBC/PKCS5PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CBC/PKCS5PADDING");
-        put("Cipher.AES/CBC/PKCS7PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CBC/PKCS7PADDING");
-        put("Cipher.AES/CBC/ZEROSPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CBC/ZEROSPADDING");
-        put("Cipher.AES/CBC/ISO7816PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CBC/ISO7816PADDING");
-        put("Cipher.AES/CBC/X923PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CBC/X923PADDING");
-
-        // CTR mode (stream cipher, no padding needed)
-        put("Cipher.AES/CTR/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/CTR/NOPADDING");
-
-        // GCM mode (authenticated encryption)
-        put("Cipher.AES/GCM/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$AESCipherOidImpl AES/GCM/NOPADDING");
-
-
-        // Register specific transformations
-        // ECB mode
-        put("Cipher.SM4/ECB/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/ECB/NOPADDING");
-        put("Cipher.SM4/ECB/PKCS5PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/ECB/PKCS5PADDING");
-        put("Cipher.SM4/ECB/PKCS7PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/ECB/PKCS7PADDING");
-        put("Cipher.SM4/ECB/ZEROSPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/ECB/ZEROSPADDING");
-        put("Cipher.SM4/ECB/ISO7816PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/ECB/ISO7816PADDING");
-        put("Cipher.SM4/ECB/X923PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/ECB/X923PADDING");
-
-        // CBC mode
-        put("Cipher.SM4/CBC/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CBC/NOPADDING");
-        put("Cipher.SM4/CBC/PKCS5PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CBC/PKCS5PADDING");
-        put("Cipher.SM4/CBC/PKCS7PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CBC/PKCS7PADDING");
-        put("Cipher.SM4/CBC/ZEROSPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CBC/ZEROSPADDING");
-        put("Cipher.SM4/CBC/ISO7816PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CBC/ISO7816PADDING");
-        put("Cipher.SM4/CBC/X923PADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CBC/X923PADDING");
-
-        // CTR mode (stream cipher, no padding needed)
-        put("Cipher.SM4/CTR/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CTR/NOPADDING");
-
-        // GCM mode (authenticated encryption)
-        put("Cipher.SM4/GCM/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/GCM/NOPADDING");
-
-        // CFB mode (stream cipher)
-        put("Cipher.SM4/CFB/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/CFB/NOPADDING");
-
-        // OFB mode (stream cipher)
-        put("Cipher.SM4/OFB/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/OFB/NOPADDING");
-
-        // XTS mode
-        put("Cipher.SM4/XTS/NOPADDING", "org.openhitls.crypto.jce.HiTls4jProvider$SM4CipherOidImpl SM4/XTS/NOPADDING");
+        // AES/SM4 transformations use the base Cipher services and their
+        // engineSetMode/engineSetPadding methods; no separate implementation is needed.
 
         // Register message digests
         put("MessageDigest.SHA-1", "org.openhitls.crypto.jce.digest.MessageDigest$SHA1");

@@ -319,6 +319,12 @@ public class RSASigner extends SignatureSpi {
         }
     }
 
+    public static final class SHA1withRSAPSS extends RSASigner {
+        public SHA1withRSAPSS() {
+            super("SHA1", new RSAPadding.PSSParameterSpec("SHA1"));
+        }
+    }
+
     public static final class SHA224withRSAPSS extends RSASigner {
         public SHA224withRSAPSS() {
             super("SHA224", new RSAPadding.PSSParameterSpec("SHA224"));
