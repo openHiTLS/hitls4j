@@ -11,7 +11,7 @@ HiTLS4J integrates the openHiTLS cryptographic library with Java applications th
 HiTLS4J provides the following cryptographic functionalities:
 
 ### Symmetric Ciphers
-- **AES**: Supports ECB, CBC, CTR, and GCM modes with various padding options
+- **AES**: Supports ECB, CBC, CTR, CFB, OFB, GCM, and XTS modes with various padding options
 - **SM4**: Supports ECB, CBC, CTR, GCM, CFB, OFB, and XTS modes with various padding options
 
 ### Asymmetric Ciphers
@@ -511,7 +511,7 @@ byte[] receiverSharedKey = kaReceiver.generateSecret();
 ## Supported Algorithms
 
 ### Cipher Algorithms
-- `AES` (with modes: ECB, CBC, CTR, GCM)
+- `AES` (with modes: ECB, CBC, CTR, CFB, OFB, GCM, XTS)
 - `SM4` (with modes: ECB, CBC, CTR, GCM, CFB, OFB, XTS)
 - `RSA`
 - `SM2`

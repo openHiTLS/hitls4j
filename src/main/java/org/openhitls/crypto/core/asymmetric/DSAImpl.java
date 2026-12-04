@@ -20,6 +20,11 @@ import org.openhitls.crypto.core.NativeResource;
 import org.openhitls.crypto.core.NativeResourceUtil;
 import org.openhitls.crypto.core.SensitiveDataUtil;
 import org.openhitls.crypto.core.SensitiveDataUtil.KeyMaterial;
+import org.openhitls.crypto.jce.provider.NativeLoader;
+
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 public class DSAImpl extends NativeResource {
     private boolean parametersSet = false;
@@ -125,5 +130,106 @@ public class DSAImpl extends NativeResource {
             throw new IllegalStateException("Public key not initialized");
         }
         return CryptoNative.dsaVerify(nativeContext, data, signature, hashAlgorithm);
+    }
+
+    /** DSA domain parameters and generation evidence for ACVP. */
+    public static final class DomainParameters {
+        private final BigInteger p;
+        private final BigInteger q;
+        private final BigInteger g;
+        private final BigInteger h;
+        private final byte[] seed;
+        private final int counter;
+        private final int index;
+
+        private DomainParameters(byte[][] data, int index) {
+            p = new BigInteger(1, data[0]);
+            q = new BigInteger(1, data[1]);
+            g = new BigInteger(1, data[2]);
+            seed = data[3].clone();
+            counter = ByteBuffer.wrap(data[4]).getInt();
+            h = new BigInteger(1, data[5]);
+            this.index = index;
+        }
+
+        public BigInteger getP() {
+            return p;
+        }
+
+        public BigInteger getQ() {
+            return q;
+        }
+
+        public BigInteger getG() {
+            return g;
+        }
+
+        /** Returns the base used for unverifiable G, or zero for canonical G. */
+        public BigInteger getH() {
+            return h;
+        }
+
+        public byte[] getSeed() {
+            return seed.clone();
+        }
+
+        public int getCounter() {
+            return counter;
+        }
+
+        public int getIndex() {
+            return index;
+        }
+    }
+
+    private static String normalizeHash(String name) {
+        if (name == null) {
+            throw new IllegalArgumentException("Hash is required");
+        }
+        if (name.matches("SHA2-(224|256|384|512)")) {
+            return "SHA-" + name.substring(5);
+        }
+        if ("SM3".equals(name) || name.matches("SHA-?(1|224|256|384|512)")) {
+            return name;
+        }
+        throw new IllegalArgumentException("Unsupported DSA hash: " + name);
+    }
+
+    /** Generates ACVP parameters with unverifiable G for index -1 or canonical G for indices 0..255. */
+    public static DomainParameters generateDomainParameters(int l, int n, String hash, int index, int seedLength) {
+        boolean validSize = (l == 1024 && n == 160) || (l == 2048 && (n == 224 || n == 256))
+                || (l == 3072 && n == 256);
+        if (!validSize || index < -1 || index > 255 || seedLength < (n + 7) / 8 || seedLength > 256) {
+            throw new IllegalArgumentException("Invalid DSA domain generation parameters");
+        }
+        NativeLoader.load();
+        return new DomainParameters(CryptoNative.dsaDomainGenerate(l, n, normalizeHash(hash), index, seedLength), index);
+    }
+
+    private static byte[] toUnsignedBytes(byte[] value) {
+        return value.length > 1 && value[0] == 0
+                ? Arrays.copyOfRange(value, 1, value.length)
+                : value;
+    }
+
+    /** Verifies P and Q against the supplied seed and counter. */
+    public static boolean verifyPq(byte[] p, byte[] q, byte[] seed, int counter, String hash) {
+        if (counter < 0 || p == null || q == null || seed == null || p.length == 0 || q.length == 0 || seed.length == 0) {
+            return false;
+        }
+        NativeLoader.load();
+        return CryptoNative.dsaDomainVerify(normalizeHash(hash), toUnsignedBytes(p), toUnsignedBytes(q),
+                new byte[0], seed, counter, 0, true);
+    }
+
+    /** Performs partial G validation for index -1 or canonical validation with the supplied seed for indices 0..255. */
+    public static boolean verifyG(byte[] p, byte[] q, byte[] g, byte[] seed, int index, String hash) {
+        if (index < -1 || index > 255 || p == null || q == null || g == null
+                || p.length == 0 || q.length == 0 || g.length == 0) {
+            return false;
+        }
+        NativeLoader.load();
+        return CryptoNative.dsaDomainVerify(normalizeHash(hash), toUnsignedBytes(p), toUnsignedBytes(q),
+                toUnsignedBytes(g), seed == null ? new byte[0] : seed, 0, index, false);
     }
 }

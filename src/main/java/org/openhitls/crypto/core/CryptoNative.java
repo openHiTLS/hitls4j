@@ -16,6 +16,10 @@
 package org.openhitls.crypto.core;
 
 public class CryptoNative {
+    public static native byte[][] dsaDomainGenerate(int l, int n, String hash, int index, int seedLength);
+    public static native boolean dsaDomainVerify(String hash, byte[] p, byte[] q, byte[] g,
+        byte[] seed, int counter, int index, boolean verifyPq);
+    public static native byte[][] rsaGenerateWithAuxiliarySeeds(int keyBits, byte[] exponent, byte[][] seeds);
     // Hash native methods
     public static native long messageDigestInit(String algorithm);
     public static native void messageDigestUpdate(long contextPtr, byte[] data, int offset, int length);
@@ -36,6 +40,15 @@ public class CryptoNative {
                                        int iterationCount, int keyLength);
 
     // DRBG native methods
+    public static native byte[] sm4CtrDrbgDf(byte[] entropy, byte[] nonce, byte[] personalization,
+        byte[][] operationEntropy, byte[][] additionalInputs, boolean[] reseedOperations,
+        boolean predictionResistance, int outputLength);
+    public static native byte[] sm3Drbg(byte[] entropy, byte[] nonce, byte[] personalization,
+        byte[][] operationEntropy, byte[][] additionalInputs, boolean[] reseedOperations,
+        boolean predictionResistance, int outputLength);
+    public static native byte[] ctrDrbgNoDf(int keyBits, byte[] entropy, byte[] personalization,
+        byte[][] operationEntropy, byte[][] additionalInputs, boolean[] reseedOperations,
+        boolean predictionResistance, int outputLength);
     public static native long drbgCreateContext(String algorithm);
     public static native void drbgGenerate(long contextPtr, byte[] output);
     public static native void drbgReseed(long contextPtr, byte[] additionalInput);

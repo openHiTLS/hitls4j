@@ -66,7 +66,7 @@ public final class HiTls4jProvider extends Provider {
         put("Cipher.SM4 SupportedModes", "ECB|CBC|CTR|GCM|CFB|OFB|XTS");
         put("Cipher.SM4 SupportedPaddings", "NOPADDING|PKCS5PADDING|PKCS7PADDING|ZEROSPADDING|ISO7816PADDING|X923PADDING");
         put("Cipher.AES", AESCipherImpl.class.getName());
-        put("Cipher.AES SupportedModes", "ECB|CBC|CTR|CFB|OFB|GCM");
+        put("Cipher.AES SupportedModes", "ECB|CBC|CTR|CFB|OFB|GCM|XTS");
         put("Cipher.AES SupportedPaddings", "NOPADDING|PKCS5PADDING|PKCS7PADDING|ZEROSPADDING|ISO7816PADDING|X923PADDING");
 
         // Register RSA cipher
