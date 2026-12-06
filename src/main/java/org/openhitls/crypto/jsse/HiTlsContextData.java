@@ -44,6 +44,9 @@ final class HiTlsContextData {
 
     /** Returns a parameter set with everything the context supports enabled. */
     SSLParametersImpl supportedParameters() {
-        return new SSLParametersImpl(dtls, HiTlsProtocol.supported(dtls), HiTlsCipherSuite.supportedNames());
+        SSLParametersImpl params = new SSLParametersImpl(dtls, HiTlsProtocol.supported(dtls),
+            HiTlsCipherSuite.supportedNames());
+        params.namedGroups = HiTlsNamedGroup.supportedNames(dtls);
+        return params;
     }
 }

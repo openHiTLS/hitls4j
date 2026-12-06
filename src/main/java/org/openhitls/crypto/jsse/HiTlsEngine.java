@@ -472,15 +472,24 @@ final class HiTlsEngine extends SSLEngine {
 
         String protocol13 = dtls ? HiTlsProtocol.DTLS13 : HiTlsProtocol.TLS13;
         String protocol12 = dtls ? HiTlsProtocol.DTLS12 : HiTlsProtocol.TLS12;
-        boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13);
+        byte[] groups = HiTlsNamedGroup.encode(params.namedGroups, dtls);
+        if (groups == null) {
+            throw new SSLHandshakeException("No supported named group is enabled (SSLParameters.setNamedGroups,"
+                + " system property " + HiTlsNamedGroup.PROPERTY + ")");
+        }
+        // (D)TLS 1.3 cannot do without a key exchange group, and neither can the ECDHE cipher
+        // suites of (D)TLS 1.2. openHiTLS does not build a ClientHello that offers either without one.
+        boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13)
+            && HiTlsNamedGroup.anyFor13(params.namedGroups, dtls);
         boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12);
+        boolean curves12 = HiTlsNamedGroup.anyFor12(params.namedGroups, dtls);
         boolean suites13 = false;
         boolean suites12 = false;
         int[] ids = new int[params.enabledCipherSuites.length];
         int count = 0;
         for (String name : params.enabledCipherSuites) {
             HiTlsCipherSuite suite = HiTlsCipherSuite.forName(name);
-            if (suite == null || !(suite.tls13 ? enabled13 : enabled12)) {
+            if (suite == null || !(suite.tls13 ? enabled13 : enabled12) || (suite.ecdhe && !curves12)) {
                 continue;
             }
             if (suite.tls13) {
@@ -492,12 +501,13 @@ final class HiTlsEngine extends SSLEngine {
         }
         if (count == 0) {
             throw new SSLHandshakeException(
-                "No appropriate protocol (protocol is disabled or cipher suites are inappropriate)");
+                "No appropriate protocol (protocol is disabled, or cipher suites or named groups are inappropriate)");
         }
         int version13Id = dtls ? TlsNative.VERSION_DTLS13 : TlsNative.VERSION_TLS13;
         int version12Id = dtls ? TlsNative.VERSION_DTLS12 : TlsNative.VERSION_TLS12;
         TlsNative.connSetVersions(conn, suites12 ? version12Id : version13Id, suites13 ? version13Id : version12Id);
         TlsNative.connSetCipherSuites(conn, Arrays.copyOf(ids, count), !suites13);
+        TlsNative.connSetNamedGroups(conn, groups);
 
         if (dtls) {
             int packetSize = Math.min(Math.max(params.maximumPacketSize, SSLParametersImpl.MINIMUM_PACKET_SIZE),
@@ -523,6 +533,11 @@ final class HiTlsEngine extends SSLEngine {
         peerKey = HiTlsSessionContext.peerKey(getPeerHost(), getPeerPort());
         // Comes before the server name is set: the offer looks at the name kept in the session.
         resumedFrom = sessions.offerResumable(conn, peerKey, params, sniHostName, !suites13);
+        if (resumedFrom != null && !contains(ids, count, HiTlsCipherSuite.forName(resumedFrom.getCipherSuite()))) {
+            // The named groups rule out the version or the cipher suite of the cached session.
+            TlsNative.connSetSession(conn, 0);
+            resumedFrom = null;
+        }
         if (sniHostName != null) {
             TlsNative.connSetServerName(conn, sniHostName.getBytes(StandardCharsets.US_ASCII));
         }
@@ -533,6 +548,15 @@ final class HiTlsEngine extends SSLEngine {
         if (resumedFrom == null && !params.enableSessionCreation) {
             throw new SSLHandshakeException("No existing session to resume and session creation is disabled");
         }
+    }
+
+    private static boolean contains(int[] ids, int count, HiTlsCipherSuite suite) {
+        for (int i = 0; i < count; i++) {
+            if (suite != null && ids[i] == suite.id) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The server_name a client sends when the application did not configure one. */

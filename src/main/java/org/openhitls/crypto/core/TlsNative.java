@@ -175,6 +175,12 @@ public final class TlsNative {
      */
     public static native String cipherSuiteName(int cipherSuite);
 
+    /**
+     * Returns whether the loaded openHiTLS build knows a key exchange group under {@code name},
+     * the ASCII name used in its group lists.
+     */
+    public static native boolean namedGroupAvailable(byte[] name);
+
     // ---- config ----------------------------------------------------------------------------
 
     public static native long configNew(boolean dtls, boolean server) throws SSLException;
@@ -204,6 +210,13 @@ public final class TlsNative {
      */
     public static native void connSetCipherSuites(long conn, int[] cipherSuites, boolean clearTls13)
         throws SSLException;
+
+    /**
+     * Sets the key exchange groups.
+     *
+     * @param groupList the list in the notation of {@code HITLS_SetGroupList}, in ASCII
+     */
+    public static native void connSetNamedGroups(long conn, byte[] groupList) throws SSLException;
 
     public static native void connSetClientAuth(long conn, int mode) throws SSLException;
 

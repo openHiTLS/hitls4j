@@ -53,12 +53,15 @@ final class SSLParametersImpl implements Cloneable {
     boolean useCipherSuitesOrder = true;
     String[] applicationProtocols = NO_PROTOCOLS;
     int maximumPacketSize;
+    /** Key exchange groups by their standard names, the most preferred first. */
+    String[] namedGroups;
 
     SSLParametersImpl(boolean dtls, String[] enabledProtocols, String[] enabledCipherSuites) {
         this.dtls = dtls;
         this.enabledProtocols = enabledProtocols.clone();
         this.enabledCipherSuites = enabledCipherSuites.clone();
         this.maximumPacketSize = dtls ? DEFAULT_MAXIMUM_PACKET_SIZE : 0;
+        this.namedGroups = HiTlsNamedGroup.defaultNames(dtls);
     }
 
     @Override
@@ -68,6 +71,7 @@ final class SSLParametersImpl implements Cloneable {
             copy.enabledProtocols = enabledProtocols.clone();
             copy.enabledCipherSuites = enabledCipherSuites.clone();
             copy.applicationProtocols = applicationProtocols.clone();
+            copy.namedGroups = namedGroups.clone();
             return copy;
         } catch (CloneNotSupportedException e) {
             throw new AssertionError(e);
@@ -121,6 +125,7 @@ final class SSLParametersImpl implements Cloneable {
         if (dtls) {
             PlatformApi.setMaximumPacketSize(params, maximumPacketSize);
         }
+        PlatformApi.setNamedGroups(params, namedGroups.clone());
         return params;
     }
 
@@ -163,6 +168,15 @@ final class SSLParametersImpl implements Cloneable {
                 maximumPacketSize = Math.max(packetSize, MINIMUM_PACKET_SIZE);
             }
         }
+        String[] groups = PlatformApi.getNamedGroups(params);
+        if (groups != null) {
+            setNamedGroups(groups);
+        }
+    }
+
+    /** Enables the groups of {@code groups} that are supported, in the given order. */
+    void setNamedGroups(String[] groups) {
+        namedGroups = HiTlsNamedGroup.select(groups, dtls);
     }
 
     void setApplicationProtocols(String[] protocols) {

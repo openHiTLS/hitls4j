@@ -1294,6 +1294,45 @@ static uint8_t *CopyByteArray(JNIEnv *env, jbyteArray array, uint32_t *len)
     return buf;
 }
 
+JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_TlsNative_namedGroupAvailable(JNIEnv *env, jclass cls,
+    jbyteArray name)
+{
+    (void)cls;
+    uint32_t len = 0;
+    uint8_t *group = CopyByteArray(env, name, &len);
+    if (group == NULL) {
+        return JNI_FALSE;
+    }
+    /* The group names are those of the providers a config loads, so a config answers the question. */
+    bool available = false;
+    HITLS_Config *config = len == 0 ? NULL : HITLS_CFG_NewTLSConfig();
+    if (config != NULL) {
+        available = HITLS_CFG_SetGroupList(config, (const char *)group, len) == HITLS_SUCCESS;
+        HITLS_CFG_FreeConfig(config);
+    }
+    free(group);
+    BSL_ERR_ClearError();
+    return available ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetNamedGroups(JNIEnv *env, jclass cls,
+    jlong handle, jbyteArray groupList)
+{
+    (void)cls;
+    TlsConn *conn = ConnFromHandle(env, handle);
+    if (conn == NULL) {
+        return;
+    }
+    uint32_t len = 0;
+    uint8_t *groups = CopyByteArray(env, groupList, &len);
+    if (groups == NULL) {
+        return;
+    }
+    int32_t ret = len == 0 ? HITLS_NULL_INPUT : HITLS_SetGroupList(conn->ctx, (const char *)groups, len);
+    free(groups);
+    CheckRet(env, "HITLS_SetGroupList", ret);
+}
+
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetServerName(JNIEnv *env, jclass cls,
     jlong handle, jbyteArray hostName)
 {

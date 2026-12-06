@@ -20,15 +20,17 @@ import java.lang.reflect.Method;
 import javax.net.ssl.SSLParameters;
 
 /**
- * Access to {@link SSLParameters} properties that were added after Java 8 (ALPN protocols and
- * the DTLS packet size). The project is compiled for Java 8, so they are reached reflectively
- * and silently unavailable on runtimes that lack them.
+ * Access to {@link SSLParameters} properties that were added after Java 8 (ALPN protocols, the
+ * DTLS packet size and, with Java 20, the named groups). The project is compiled for Java 8, so
+ * they are reached reflectively and silently unavailable on runtimes that lack them.
  */
 final class PlatformApi {
     private static final Method GET_APPLICATION_PROTOCOLS = find("getApplicationProtocols");
     private static final Method SET_APPLICATION_PROTOCOLS = find("setApplicationProtocols", String[].class);
     private static final Method GET_MAXIMUM_PACKET_SIZE = find("getMaximumPacketSize");
     private static final Method SET_MAXIMUM_PACKET_SIZE = find("setMaximumPacketSize", int.class);
+    private static final Method GET_NAMED_GROUPS = find("getNamedGroups");
+    private static final Method SET_NAMED_GROUPS = find("setNamedGroups", String[].class);
 
     private PlatformApi() {
     }
@@ -59,6 +61,19 @@ final class PlatformApi {
 
     static void setMaximumPacketSize(SSLParameters params, int size) {
         invoke(SET_MAXIMUM_PACKET_SIZE, params, size);
+    }
+
+    /**
+     * Returns the named groups of {@code params}, or {@code null} if none were set or the runtime
+     * has no named group API.
+     */
+    static String[] getNamedGroups(SSLParameters params) {
+        Object value = invoke(GET_NAMED_GROUPS, params);
+        return value instanceof String[] ? (String[]) value : null;
+    }
+
+    static void setNamedGroups(SSLParameters params, String[] groups) {
+        invoke(SET_NAMED_GROUPS, params, (Object) groups);
     }
 
     private static Object invoke(Method method, Object target, Object... args) {

@@ -50,6 +50,7 @@ HiTLS4J provides the following cryptographic functionalities:
 - **API**: `SSLContext`, `SSLEngine`, `SSLSocket`, `SSLServerSocket` and the socket factories; DTLS is available through `SSLEngine`
 - **Authentication**: server and client authentication through the standard `X509KeyManager` and `X509TrustManager` interfaces, endpoint identification (`HTTPS`, `LDAPS`)
 - **Extensions**: SNI including `SNIMatcher`, ALPN, session resumption
+- **Key exchange groups**: hybrid post-quantum groups (X25519MLKEM768 by default, SecP256r1MLKEM768, SecP384r1MLKEM1024), elliptic curves and finite field groups, selected with `SSLParameters.setNamedGroups` or `jdk.tls.namedGroups`
 
 ### Provider Integration
 - **External openHiTLS providers**: HiTLS4J can load an external openHiTLS provider for algorithms exposed by that provider
@@ -606,6 +607,50 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
 - Retransmission is driven by the timer of openHiTLS. If no datagram arrives while the handshake
   status is `NEED_UNWRAP`, call `wrap`: once the timer has expired it produces the last flight again.
 
+### Key Exchange Groups (JSSE)
+
+The groups of a connection are set with `SSLParameters.setNamedGroups` (Java 20 or later) or, for
+every engine and socket created afterwards, with the system property `jdk.tls.namedGroups`:
+
+```java
+SSLParameters parameters = engine.getSSLParameters();
+parameters.setNamedGroups(new String[] {"SecP384r1MLKEM1024", "X25519MLKEM768", "x25519"});
+engine.setSSLParameters(parameters);
+```
+
+```
+java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
+```
+
+| Groups | Used with | Enabled by default |
+|--------|-----------|--------------------|
+| `X25519MLKEM768` | TLS 1.3, DTLS 1.3 | yes, first |
+| `x25519`, `secp256r1`, `secp384r1`, `secp521r1` | all versions | yes |
+| `curveSM2` | TLS 1.3 | yes |
+| `ffdhe2048`, `ffdhe3072`, `ffdhe4096`, `ffdhe6144`, `ffdhe8192` | TLS 1.3, DTLS 1.3 | yes |
+| `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` | TLS 1.3, DTLS 1.3 | no |
+| `brainpoolP256r1`, `brainpoolP384r1`, `brainpoolP512r1` | TLS 1.2, DTLS 1.2 | no |
+
+- A group is available if the openHiTLS build has it. `getSupportedSSLParameters().getNamedGroups()`
+  lists what can be enabled, and `getSSLParameters().getNamedGroups()` what is enabled.
+- Names are matched without regard to case. Unknown names, names of the other protocol family and
+  repetitions are ignored. A list that leaves no group makes the handshake fail before it starts.
+- The system property is read when an engine, socket or server socket is created, so it can be
+  changed at run time. An empty value means the defaults.
+- A client sends a key share for its first group. If that is a hybrid group it adds one for its
+  first elliptic curve, which saves a round trip with servers that lack the hybrid group.
+- A server goes by kinds of groups (hybrid, elliptic curve, finite field) in the order of its
+  list: it takes the first kind it has in common with the client, even if that needs a
+  HelloRetryRequest, and within that kind it prefers a group the client sent a key share for. A
+  hybrid group ahead of the classic ones is therefore chosen whenever the client supports it.
+  Among the groups left, the order of the server decides, or the order of the client if
+  `SSLParameters.setUseCipherSuitesOrder(false)` is set.
+- In (D)TLS 1.2 the groups are the curves of the ECDHE cipher suites, and the list of a client
+  also limits the curve of an ECDSA certificate the server may present. The DHE and RSA cipher
+  suites need no group. A list without a curve for (D)TLS 1.2 leaves the ECDHE suites out, and a
+  list without a group for (D)TLS 1.3 leaves that version out; the other version stays usable.
+  Enable (D)TLS 1.3 alone to insist on a group of the list.
+
 ### JSSE Notes and Limitations
 
 General:
@@ -621,19 +666,21 @@ General:
 - A close_notify from the peer is answered immediately, so a connection cannot be half-closed.
 - `AlgorithmConstraints` are kept in the parameters but are not applied by the stack, and the
   signature algorithm lists reported by a session are static.
-- The named groups and signature schemes are the defaults of openHiTLS.
-  `SSLParameters.setNamedGroups`, `SSLParameters.setSignatureSchemes` and the
-  `jdk.tls.namedGroups` system property are not evaluated.
+- The signature schemes are the defaults of openHiTLS. `SSLParameters.setSignatureSchemes` and
+  the `jdk.tls.client.SignatureSchemes` and `jdk.tls.server.SignatureSchemes` system properties
+  are not evaluated.
 - `SSLSession.getPeerCertificateChain()` (the deprecated `javax.security.cert` API) is not supported.
 - An `SSLContext` throws `IllegalStateException` if it is used before `init`.
 
 Post-quantum:
 
-- Key exchange: the default groups of openHiTLS start with the hybrid group X25519MLKEM768, and a
-  client sends key shares for it and for x25519. Two endpoints of this provider agree on the
-  hybrid group in TLS 1.3 and in DTLS 1.3, and so does a peer that knows it. A peer without it,
-  such as SunJSSE of JDK 21, takes x25519. The other hybrid groups of openHiTLS
-  (SecP256r1MLKEM768, SecP384r1MLKEM1024) are not in its default list and cannot be selected.
+- Key exchange: the default groups start with the hybrid group X25519MLKEM768, and a client
+  sends key shares for it and for x25519. Two endpoints of this provider agree on the hybrid
+  group in TLS 1.3 and in DTLS 1.3, and so does a peer that knows it. A peer without it, such as
+  SunJSSE of JDK 21, takes x25519. The other hybrid groups of openHiTLS (SecP256r1MLKEM768,
+  SecP384r1MLKEM1024) are enabled through the named groups, see above. Their key shares do not
+  fit into one DTLS datagram of the default size, so the ClientHello and the ServerHello are
+  sent in fragments.
 - Certificates: ML-DSA-44, ML-DSA-65 and ML-DSA-87 keys can be used in TLS 1.3 and DTLS 1.3, for
   the server and for client authentication. (D)TLS 1.2 has no signature scheme for them. A key
   manager is asked for the key type `ML-DSA` after the classic types. A server that holds an
@@ -679,9 +726,11 @@ Interoperability:
 - Run by hand, outside the test suite, with this provider in both roles: DTLS 1.3 and DTLS 1.2
   against NSS 3.98 (x25519, secp256r1 and secp384r1, with a HelloRetryRequest from either side,
   ECDSA and RSA certificates, client authentication, the three cipher suites of TLS 1.3); DTLS 1.2
-  against OpenSSL 3.0; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768, and against
-  OpenSSL 3.5 with ML-DSA certificates. NSS 3.98 has neither the hybrid group nor ML-DSA, so in
-  DTLS 1.3 these two were exercised between openHiTLS endpoints only.
+  against OpenSSL 3.0; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768; TLS 1.3
+  against OpenSSL 3.5 with SecP256r1MLKEM768, SecP384r1MLKEM1024 and the ffdhe groups, and with
+  ML-DSA certificates. NSS 3.98 has neither a hybrid group nor ML-DSA, and OpenSSL 3.5 has no
+  DTLS 1.3, so in DTLS 1.3 the hybrid groups and ML-DSA were exercised between openHiTLS
+  endpoints only.
 - A server that openHiTLS sets up for all DTLS versions sends its HelloVerifyRequest under the
   DTLCP version 0x0101 when the library is built with DTLCP. OpenSSL drops such a record and NSS
   rejects it, so the provider puts DTLS 1.0 into these records, as RFC 6347, section 4.2.1 asks.

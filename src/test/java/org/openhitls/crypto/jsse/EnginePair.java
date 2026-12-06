@@ -19,6 +19,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -44,6 +45,7 @@ final class EnginePair {
         private final Deque<byte[]> datagrams = new ArrayDeque<>();
         private ByteBuffer stream = ByteBuffer.allocate(1 << 16);
         private Filter filter;
+        private List<byte[]> capture;
         private int sent;
         long bytes;
 
@@ -53,6 +55,11 @@ final class EnginePair {
 
         void setFilter(Filter filter) {
             this.filter = filter;
+        }
+
+        /** Keeps a copy of everything that is sent in this direction, lost datagrams included. */
+        void captureTo(List<byte[]> sink) {
+            this.capture = sink;
         }
 
         int datagramsSent() {
@@ -69,6 +76,11 @@ final class EnginePair {
                 return;
             }
             bytes += produced.remaining();
+            if (capture != null) {
+                byte[] copy = new byte[produced.remaining()];
+                produced.duplicate().get(copy);
+                capture.add(copy);
+            }
             if (datagram) {
                 byte[] packet = new byte[produced.remaining()];
                 produced.get(packet);
@@ -161,6 +173,10 @@ final class EnginePair {
     static EnginePair dtls(SSLContext clientContext, SSLContext serverContext) {
         return new EnginePair(clientContext.createSSLEngine("localhost", 4433),
             serverContext.createSSLEngine("localhost", 50000), true);
+    }
+
+    boolean isDatagram() {
+        return datagram;
     }
 
     boolean isHandshakeFinished() {

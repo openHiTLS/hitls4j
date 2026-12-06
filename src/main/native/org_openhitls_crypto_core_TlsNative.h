@@ -86,6 +86,14 @@ JNIEXPORT jstring JNICALL Java_org_openhitls_crypto_core_TlsNative_cipherSuiteNa
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    namedGroupAvailable
+ * Signature: ([B)Z
+ */
+JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_TlsNative_namedGroupAvailable
+  (JNIEnv *, jclass, jbyteArray);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    configNew
  * Signature: (ZZ)J
  */
@@ -147,6 +155,14 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetVersions
  */
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetCipherSuites
   (JNIEnv *, jclass, jlong, jintArray, jboolean);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    connSetNamedGroups
+ * Signature: (J[B)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetNamedGroups
+  (JNIEnv *, jclass, jlong, jbyteArray);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative

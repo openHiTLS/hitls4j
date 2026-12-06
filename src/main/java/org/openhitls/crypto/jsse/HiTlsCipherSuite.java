@@ -46,6 +46,8 @@ final class HiTlsCipherSuite {
     final boolean enabledByDefault;
     /** Key exchange name handed to {@code X509TrustManager.checkServerTrusted} as authType. */
     final String authType;
+    /** Whether this is a (D)TLS 1.2 suite whose key exchange needs an elliptic curve. */
+    final boolean ecdhe;
     /** Smallest number of bytes a record adds to its plaintext, not counting the record header. */
     final int minOverhead;
     /** Largest number of bytes a record adds to its plaintext, not counting the record header. */
@@ -130,6 +132,7 @@ final class HiTlsCipherSuite {
         int with = name.indexOf("_WITH_");
         this.tls13 = with < 0;
         this.authType = tls13 ? "UNKNOWN" : name.substring("TLS_".length(), with);
+        this.ecdhe = authType.startsWith("ECDHE_");
 
         int tag = 16;
         if (tls13) {
