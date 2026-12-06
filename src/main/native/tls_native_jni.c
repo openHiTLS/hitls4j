@@ -98,6 +98,7 @@
 /* The first byte of a DTLS 1.3 ciphertext record is 001xxxxx, above every content type. */
 #define DTLS13_CIPHERTEXT_FIRST_BYTE 0x20
 #define REC_HANDSHAKE 22
+#define HS_CLIENT_HELLO 1
 #define HS_HELLO_VERIFY_REQUEST 3
 #define DTLS10_VERSION_MAJOR 0xfe
 #define DTLS10_VERSION_MINOR 0xff
@@ -136,6 +137,10 @@ typedef struct {
     /* Outbound datagrams (DTLS). */
     Datagram *dgramHead;
     Datagram *dgramTail;
+    /* How many datagrams the stack has written so far. */
+    uint32_t dgramWritten;
+    /* The HelloVerifyRequest a server sent last, kept until it sends anything else. */
+    Datagram *helloVerify;
 
     /* Scratch copies of heap ByteBuffer contents. */
     uint8_t *inScratch;
@@ -372,25 +377,81 @@ static void UseDtlsVersionBeforeNegotiation(uint8_t *data, uint32_t len)
     }
 }
 
-static bool DatagramAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
+static Datagram *DatagramNew(const uint8_t *data, uint32_t len)
 {
     Datagram *node = (Datagram *)malloc(sizeof(Datagram) + len);
     if (node == NULL) {
-        return false;
+        return NULL;
     }
     node->next = NULL;
     node->len = len;
     memcpy(node->data, data, len);
-    if (!conn->isClient) {
-        UseDtlsVersionBeforeNegotiation(node->data, len);
-    }
+    return node;
+}
+
+static void DatagramEnqueue(TlsConn *conn, Datagram *node)
+{
     if (conn->dgramTail == NULL) {
         conn->dgramHead = node;
     } else {
         conn->dgramTail->next = node;
     }
     conn->dgramTail = node;
+}
+
+/* True if the datagram starts with a record of the first epoch that opens with this handshake message. */
+static bool StartsWithPlainHandshake(const uint8_t *data, uint32_t len, uint8_t type)
+{
+    return len >= DTLS_RECORD_HEADER_LEN + DTLS_HANDSHAKE_HEADER_LEN && data[0] == REC_HANDSHAKE &&
+        data[3] == 0 && data[4] == 0 && data[DTLS_RECORD_HEADER_LEN] == type;
+}
+
+static bool DatagramAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
+{
+    Datagram *node = DatagramNew(data, len);
+    if (node == NULL) {
+        return false;
+    }
+    if (!conn->isClient) {
+        UseDtlsVersionBeforeNegotiation(node->data, len);
+        free(conn->helloVerify);
+        /* Without memory for the copy the request is simply not repeated. */
+        conn->helloVerify = StartsWithPlainHandshake(node->data, len, HS_HELLO_VERIFY_REQUEST) ?
+            DatagramNew(node->data, len) : NULL;
+    }
+    DatagramEnqueue(conn, node);
+    conn->dgramWritten++;
     return true;
+}
+
+/*
+ * A client that misses the HelloVerifyRequest sends its ClientHello again and expects another
+ * HelloVerifyRequest: the server keeps no timer for this message (RFC 6347, section 4.2.4). A
+ * server of openHiTLS whose highest version is DTLS 1.3 handles the repeated ClientHello by the
+ * rules of DTLS 1.3 as long as no version is negotiated, which drop it as an old message, so a
+ * DTLS 1.2 client never gets its cookie. If the stack stays silent on such a ClientHello, the
+ * HelloVerifyRequest is sent again as it was. It keeps its record sequence number: the stack goes
+ * on counting from there, and a client that did get the first one discards this one as a duplicate.
+ */
+static void RepeatHelloVerifyRequest(TlsConn *conn)
+{
+    const Datagram *sent = conn->helloVerify;
+    if (sent == NULL || conn->in == NULL || conn->inOff == 0 ||
+        !StartsWithPlainHandshake(conn->in, conn->inLen, HS_CLIENT_HELLO)) {
+        return;
+    }
+    /* The ClientHello that was answered has the message_seq of the answer; one answer for its first fragment. */
+    const uint8_t *hello = conn->in + DTLS_RECORD_HEADER_LEN;
+    const uint8_t *answer = sent->data + DTLS_RECORD_HEADER_LEN;
+    bool sameMessage = hello[4] == answer[4] && hello[5] == answer[5];
+    bool firstFragment = hello[6] == 0 && hello[7] == 0 && hello[8] == 0;
+    if (!sameMessage || !firstFragment) {
+        return;
+    }
+    Datagram *again = DatagramNew(sent->data, sent->len);
+    if (again != NULL) {
+        DatagramEnqueue(conn, again);
+    }
 }
 
 static void DatagramPop(TlsConn *conn)
@@ -1118,6 +1179,7 @@ static void ConnDestroy(JNIEnv *env, TlsConn *conn)
     while (conn->dgramHead != NULL) {
         DatagramPop(conn);
     }
+    free(conn->helloVerify);
     free(conn->out);
     free(conn->inScratch);
     if (conn->plainScratch != NULL) {
@@ -1527,8 +1589,12 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connDoHandshake
         return 0;
     }
     EnterCall(conn, env, callbacks);
+    uint32_t written = conn->dgramWritten;
     int32_t ret = conn->isClient ? HITLS_Connect(conn->ctx) : HITLS_Accept(conn->ctx);
     LeaveCall(conn);
+    if (ret == HITLS_REC_NORMAL_RECV_BUF_EMPTY && conn->dgramWritten == written) {
+        RepeatHelloVerifyRequest(conn);
+    }
     uint32_t consumed = conn->inOff;
     ClearInbound(conn);
     int32_t status = ResultStatus(env, conn, conn->isClient ? "HITLS_Connect" : "HITLS_Accept", ret, true);

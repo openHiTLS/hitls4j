@@ -444,6 +444,39 @@ public class HiTlsDtlsEngineTest extends BaseTest {
         }
     }
 
+    /**
+     * A server keeps no timer for its HelloVerifyRequest (RFC 6347, 4.2.4): the client that misses it sends
+     * its ClientHello again and has to get another one, also from a server that has DTLS 1.3 enabled.
+     */
+    @Test
+    public void lostHelloVerifyRequestIsSentAgain() throws Exception {
+        for (boolean serverWithDtls13 : new boolean[] {true, false}) {
+            EnginePair pair = pair(DTLS12);
+            if (!serverWithDtls13) {
+                pair.server.setEnabledProtocols(new String[] {DTLS12});
+            }
+            List<byte[]> fromServer = new ArrayList<>();
+            pair.toClient.captureTo(fromServer);
+            pair.toClient.setFilter((index, datagram) -> index != 0);
+            pair.handshake();
+            assertEquals(DTLS12, pair.client.getSession().getProtocol());
+            assertEquals(DTLS12, pair.server.getSession().getProtocol());
+            assertRoundTrip(pair, 100);
+
+            int requests = 0;
+            for (byte[] datagram : fromServer) {
+                boolean firstEpochHandshake = datagram[0] == 22 && datagram[3] == 0 && datagram[4] == 0;
+                if (firstEpochHandshake && datagram[13] == 3) {
+                    requests++;
+                }
+            }
+            // The one that was lost and one for the ClientHello the client sent again.
+            assertEquals("HelloVerifyRequests of a server " + (serverWithDtls13 ? "with" : "without") + " DTLS 1.3",
+                2, requests);
+            assertEquals("hello_verify_request", 3, fromServer.get(1)[13]);
+        }
+    }
+
     @Test
     public void duplicatedAndReorderedApplicationData() throws Exception {
         for (String protocol : new String[] {DTLS13, DTLS12}) {

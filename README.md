@@ -731,9 +731,15 @@ Interoperability:
   ML-DSA certificates. NSS 3.98 has neither a hybrid group nor ML-DSA, and OpenSSL 3.5 has no
   DTLS 1.3, so in DTLS 1.3 the hybrid groups and ML-DSA were exercised between openHiTLS
   endpoints only.
-- A server that openHiTLS sets up for all DTLS versions sends its HelloVerifyRequest under the
-  DTLCP version 0x0101 when the library is built with DTLCP. OpenSSL drops such a record and NSS
-  rejects it, so the provider puts DTLS 1.0 into these records, as RFC 6347, section 4.2.1 asks.
+- DTLS 1.2 with other implementations needs two corrections to what openHiTLS (seen at commit
+  0ca993d) puts on the wire or leaves out. The provider makes them outside the stack, and each of
+  them steps aside once the stack does it by itself:
+  - A server that openHiTLS sets up for all DTLS versions sends its HelloVerifyRequest under the
+    DTLCP version 0x0101 when the library is built with DTLCP. OpenSSL drops such a record and NSS
+    rejects it, so the provider puts DTLS 1.0 into these records, as RFC 6347, section 4.2.1 asks.
+  - A server that has DTLS 1.3 enabled as well does not answer the ClientHello that a DTLS 1.2
+    client sends again after it lost the HelloVerifyRequest. The provider sends the
+    HelloVerifyRequest again.
 - A TLS 1.3 client on openHiTLS sends an alert unencrypted if it is raised while the server's
   first flight is being processed, for example when the server certificate is rejected. Another
   implementation on the server side may then report a decryption error instead of the alert.
