@@ -726,14 +726,25 @@ Interoperability:
 - The tests run both directions against the JDK's own provider (SunJSSE of JDK 8, 17 and 21):
   TLS 1.3 and TLS 1.2 with engines, sockets and HTTPS, and DTLS 1.2. SunJSSE has no DTLS 1.3, and
   no DTLS at all in Java 8, so the test suite runs DTLS 1.3 between two openHiTLS endpoints only.
-- Run by hand, outside the test suite, with this provider in both roles: DTLS 1.3 and DTLS 1.2
-  against NSS 3.98 (x25519, secp256r1 and secp384r1, with a HelloRetryRequest from either side,
-  ECDSA and RSA certificates, client authentication, the three cipher suites of TLS 1.3); DTLS 1.2
-  against OpenSSL 3.0; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768; TLS 1.3
-  against OpenSSL 3.5 with SecP256r1MLKEM768, SecP384r1MLKEM1024 and the ffdhe groups, and with
-  ML-DSA certificates. NSS 3.98 has neither a hybrid group nor ML-DSA, and OpenSSL 3.5 has no
-  DTLS 1.3, so in DTLS 1.3 the hybrid groups and ML-DSA were exercised between openHiTLS
-  endpoints only.
+- `HiTlsNssInteropTest` runs DTLS 1.3 and DTLS 1.2 against NSS over UDP on the loopback
+  interface, with this provider in both roles: x25519, secp256r1 and secp384r1, a
+  HelloRetryRequest from either side, ECDSA and RSA certificates, client authentication, the three
+  cipher suites of TLS 1.3, KeyUpdate, and handshakes in which a datagram is lost. NSS shares no
+  code with openHiTLS and has DTLS 1.3. The test is left out of a normal build:
+
+  ```bash
+  mvn test -Dtest=HiTlsNssInteropTest -Dhitls4j.test.nss=true
+  ```
+
+  The environment variable `HITLS4J_TEST_NSS=true` does the same. It needs `python3` (another
+  interpreter: `-Dhitls4j.test.python=...`), the NSS libraries `libnss3.so`, `libssl3.so` and
+  `libnspr4.so`, and the NSS tools `certutil` and `pk12util`. The cases were written against
+  NSS 3.98.
+- Run by hand, outside the test suite: DTLS 1.2 against OpenSSL 3.0 in both roles, also with lost
+  datagrams; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768; TLS 1.3 against
+  OpenSSL 3.5 with SecP256r1MLKEM768, SecP384r1MLKEM1024 and the ffdhe groups, and with ML-DSA
+  certificates. NSS 3.98 has neither a hybrid group nor ML-DSA, and OpenSSL 3.5 has no DTLS 1.3, so
+  in DTLS 1.3 the hybrid groups and ML-DSA were exercised between openHiTLS endpoints only.
 - DTLS 1.2 with other implementations needs three corrections to what openHiTLS (seen at commit
   0ca993d) puts on the wire or leaves out. The provider makes them outside the stack, and each of
   them steps aside once the stack does it by itself:
