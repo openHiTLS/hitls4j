@@ -2,6 +2,8 @@
 
 HiTLS4J is a Java Cryptography Extension (JCE) provider that wraps the native openHiTLS cryptographic library. It provides a complete implementation of the JCE API, allowing Java applications to use the cryptographic algorithms provided by openHiTLS through standard Java security interfaces.
 
+The provider also implements JSSE (`SSLContext`) on top of the openHiTLS protocol stack, so TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2 are available through the standard `javax.net.ssl` API.
+
 ## Overview
 
 HiTLS4J integrates the openHiTLS cryptographic library with Java applications through JNI (Java Native Interface). It implements a JCE provider that can be registered with the Java Security framework, enabling the use of various cryptographic algorithms through standard Java APIs.
@@ -42,6 +44,12 @@ HiTLS4J provides the following cryptographic functionalities:
 - **DSA**: Key pair generation
 - **EC/ECDSA/SM2**: Key pair generation for various curves (secp256r1, secp384r1, secp521r1, sm2p256v1)
 - **Symmetric Keys**: Generation for AES and SM4
+
+### TLS and DTLS (JSSE)
+- **Protocols**: TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2, run by the openHiTLS protocol stack
+- **API**: `SSLContext`, `SSLEngine`, `SSLSocket`, `SSLServerSocket` and the socket factories; DTLS is available through `SSLEngine`
+- **Authentication**: server and client authentication through the standard `X509KeyManager` and `X509TrustManager` interfaces, endpoint identification (`HTTPS`, `LDAPS`)
+- **Extensions**: SNI including `SNIMatcher`, ALPN, session resumption
 
 ### Provider Integration
 - **External openHiTLS providers**: HiTLS4J can load an external openHiTLS provider for algorithms exposed by that provider
@@ -508,6 +516,157 @@ kaReceiver.doPhase(new MLKEMCiphertextKey(ciphertext), true);
 byte[] receiverSharedKey = kaReceiver.generateSecret();
 ```
 
+### Using TLS (JSSE)
+
+The provider registers `SSLContext` implementations. Key managers and trust managers are the
+standard ones, for example those created by the JDK's `KeyManagerFactory` and `TrustManagerFactory`.
+
+Client:
+
+```java
+KeyStore trustStore = KeyStore.getInstance("PKCS12");
+try (InputStream in = new FileInputStream("truststore.p12")) {
+    trustStore.load(in, trustStorePassword);
+}
+TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+tmf.init(trustStore);
+
+SSLContext context = SSLContext.getInstance("TLS", HiTls4jProvider.PROVIDER_NAME);
+context.init(null, tmf.getTrustManagers(), null);
+
+try (SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket("example.com", 443)) {
+    SSLParameters parameters = socket.getSSLParameters();
+    parameters.setEndpointIdentificationAlgorithm("HTTPS");
+    socket.setSSLParameters(parameters);
+    socket.startHandshake();
+
+    OutputStream out = socket.getOutputStream();
+    InputStream in = socket.getInputStream();
+    // exchange application data
+}
+```
+
+Server:
+
+```java
+KeyStore keyStore = KeyStore.getInstance("PKCS12");
+try (InputStream in = new FileInputStream("server.p12")) {
+    keyStore.load(in, keyStorePassword);
+}
+KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+kmf.init(keyStore, keyStorePassword);
+
+SSLContext context = SSLContext.getInstance("TLS", HiTls4jProvider.PROVIDER_NAME);
+context.init(kmf.getKeyManagers(), null, null);
+
+try (SSLServerSocket server = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(8443)) {
+    try (SSLSocket socket = (SSLSocket) server.accept()) {
+        // exchange application data
+    }
+}
+```
+
+The same context creates `SSLEngine` instances with `context.createSSLEngine(host, port)`, and its
+socket factory can be handed to other APIs, for example
+`HttpsURLConnection.setSSLSocketFactory(context.getSocketFactory())`. Protocols, cipher suites,
+server names, SNI matchers and ALPN protocols are configured through `SSLParameters` as usual.
+
+To make this the default JSSE implementation of the JVM, register the provider ahead of the JDK's:
+
+```java
+Security.insertProviderAt(new HiTls4jProvider(), 1);
+SSLContext context = SSLContext.getDefault();
+```
+
+The `Default` context reads the `javax.net.ssl.keyStore*` system properties and uses the default
+trust manager factory.
+
+### Using DTLS (JSSE)
+
+DTLS is used through `SSLEngine`; the application moves the datagrams.
+
+```java
+SSLContext context = SSLContext.getInstance("DTLS", HiTls4jProvider.PROVIDER_NAME);
+context.init(keyManagers, trustManagers, null);
+
+SSLEngine engine = context.createSSLEngine(peerHost, peerPort);
+engine.setUseClientMode(true);
+
+SSLParameters parameters = engine.getSSLParameters();
+parameters.setMaximumPacketSize(1200); // Java 9 or later
+engine.setSSLParameters(parameters);
+
+ByteBuffer datagram = ByteBuffer.allocate(engine.getSession().getPacketBufferSize());
+ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBufferSize());
+```
+
+- Every `wrap` call produces at most one datagram, and every `unwrap` call takes one datagram.
+- The largest datagram is 1472 bytes unless `SSLParameters.setMaximumPacketSize` sets another
+  limit (at least 208 bytes). The setter came with Java 9; on Java 8 the limit cannot be changed.
+- Retransmission is driven by the timer of openHiTLS. If no datagram arrives while the handshake
+  status is `NEED_UNWRAP`, call `wrap`: once the timer has expired it produces the last flight again.
+
+### JSSE Notes and Limitations
+
+General:
+
+- TLS runs on the default openHiTLS library context. A provider loaded with
+  `ProviderConfig.loadProvider(...)` is not used by the protocol stack.
+- The private key returned by the key manager is handed to openHiTLS in PKCS#8 form, so
+  `PrivateKey.getEncoded()` must return it. Keys that cannot be exported are not supported.
+  RSA and EC keys are covered by the tests.
+- The `SecureRandom` passed to `SSLContext.init` is ignored; openHiTLS uses its own DRBG.
+- TLCP, PSK and CCM_8 cipher suites are not exposed.
+- Renegotiation is not supported.
+- A close_notify from the peer is answered immediately, so a connection cannot be half-closed.
+- `AlgorithmConstraints` are kept in the parameters but are not applied by the stack, and the
+  signature algorithm lists reported by a session are static.
+- The named groups and signature schemes are the defaults of openHiTLS.
+  `SSLParameters.setNamedGroups`, `SSLParameters.setSignatureSchemes` and the
+  `jdk.tls.namedGroups` system property are not evaluated.
+- `SSLSession.getPeerCertificateChain()` (the deprecated `javax.security.cert` API) is not supported.
+- An `SSLContext` throws `IllegalStateException` if it is used before `init`.
+
+Session resumption:
+
+- A client offers a cached session only to a connection with the same peer, server name and
+  endpoint identification algorithm, because a resumed handshake does not show the certificate to
+  the trust manager again.
+- If the highest enabled version of a client is (D)TLS 1.2, openHiTLS takes the server name of a
+  resumption ClientHello from the session, and it keeps the name there only if the server
+  acknowledged it. Such a client therefore resumes under a server name only if the server
+  acknowledged the name; otherwise it does a full handshake.
+- A server keeps sessions that were set up with and without required client authentication
+  apart. A session offered under the other setting is not resumed: TLS 1.2 falls back to a full
+  handshake, TLS 1.3 fails the handshake and the client drops the session.
+- After a resumption by ticket a server session contains only the leaf certificate of the client.
+- A session carried by a ticket has no identifier on the wire; `SSLSession.getId()` then returns
+  an identifier generated locally.
+- `SSLSession.invalidate()` on the server side does not remove the session from the cache inside
+  openHiTLS and does not revoke tickets that were already issued.
+
+Server side:
+
+- The key manager is asked for the certificates when the first ClientHello arrives, before the
+  protocol version and the cipher suite are known (for DTLS also before the cookie exchange). One
+  certificate per key type is installed and the stack chooses among them.
+- A requested server name is accepted if it matches an `SNIMatcher` or if no matcher is set.
+  openHiTLS puts the acknowledgement into a (D)TLS 1.2 ServerHello only if (D)TLS 1.3 is not
+  enabled on the server.
+
+Interoperability:
+
+- The tests run both directions against the JDK's own provider (SunJSSE of JDK 8, 17 and 21):
+  TLS 1.3 and TLS 1.2 with engines, sockets and HTTPS, and DTLS 1.2. SunJSSE has no DTLS 1.3, and
+  no DTLS at all in Java 8, so DTLS 1.3 is tested between two openHiTLS endpoints only.
+- A TLS 1.3 client on openHiTLS sends an alert unencrypted if it is raised while the server's
+  first flight is being processed, for example when the server certificate is rejected. Another
+  implementation on the server side may then report a decryption error instead of the alert.
+- With the default groups a TLS 1.3 client on openHiTLS sends key shares for X25519MLKEM768 and
+  x25519. SunJSSE of Java 8 has neither group and asks for a second ClientHello, and it does not
+  resume a session after that. Against such a server every TLS 1.3 connection is a full
+  handshake; TLS 1.2 sessions are resumed.
+
 ## Supported Algorithms
 
 ### Cipher Algorithms
@@ -567,6 +726,26 @@ byte[] receiverSharedKey = kaReceiver.generateSecret();
 - `McEliece-6688128`, `McEliece-6688128f`, `McEliece-6688128pc`, `McEliece-6688128pcf`
 - `McEliece-6960119`, `McEliece-6960119f`, `McEliece-6960119pc`, `McEliece-6960119pcf`
 - `McEliece-8192128`, `McEliece-8192128f`, `McEliece-8192128pc`, `McEliece-8192128pcf`
+
+### SSLContext Algorithms
+- `TLS`, `TLSv1.3`, `Default`: TLSv1.3 and TLSv1.2 enabled
+- `TLSv1.2`: TLSv1.2 enabled; TLSv1.3 can be added with `setEnabledProtocols`
+- `DTLS`, `DTLSv1.3`: DTLSv1.3 and DTLSv1.2 enabled
+- `DTLSv1.2`: DTLSv1.2 enabled; DTLSv1.3 can be added with `setEnabledProtocols`
+
+### TLS Cipher Suites
+The names are the standard JSSE names. A suite is listed as supported only if the loaded openHiTLS build provides it.
+
+Enabled by default:
+- TLS 1.3 and DTLS 1.3: `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256`
+- TLS 1.2 and DTLS 1.2: `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_DHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_DHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
+
+Supported, to be enabled with `setEnabledCipherSuites`:
+- `TLS_AES_128_CCM_SHA256`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`, `TLS_ECDHE_ECDSA_WITH_AES_128_CCM`, `TLS_DHE_RSA_WITH_AES_256_CCM`, `TLS_DHE_RSA_WITH_AES_128_CCM`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`, `TLS_DHE_RSA_WITH_AES_256_CBC_SHA256`, `TLS_DHE_RSA_WITH_AES_128_CBC_SHA256`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`, `TLS_DHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_DHE_RSA_WITH_AES_128_CBC_SHA`
+- `TLS_RSA_WITH_AES_256_GCM_SHA384`, `TLS_RSA_WITH_AES_128_GCM_SHA256`, `TLS_RSA_WITH_AES_256_CCM`, `TLS_RSA_WITH_AES_128_CCM`, `TLS_RSA_WITH_AES_256_CBC_SHA256`, `TLS_RSA_WITH_AES_128_CBC_SHA256`, `TLS_RSA_WITH_AES_256_CBC_SHA`, `TLS_RSA_WITH_AES_128_CBC_SHA`
 
 ## License
 

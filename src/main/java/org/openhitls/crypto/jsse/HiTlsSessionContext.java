@@ -1,0 +1,327 @@
+/*
+ * Copyright (c) 2026 openHiTLS. All Rights Reserved.
+ *
+ * hitls4j is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *
+ *     http://license.coscl.org.cn/MulanPSL2
+ *
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+package org.openhitls.crypto.jsse;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSessionContext;
+
+import org.openhitls.crypto.core.TlsNative;
+
+/**
+ * Session context of one side (client or server) of an {@code SSLContext}.
+ *
+ * <p>It owns the native configuration its connections are created from. A server resumes from
+ * the session cache and the tickets kept inside that configuration; a client keeps the native
+ * sessions it was handed, indexed by peer, and offers them to later connections.</p>
+ */
+final class HiTlsSessionContext implements SSLSessionContext {
+    private static final int DEFAULT_CACHE_SIZE = 20480;
+    private static final int DEFAULT_TIMEOUT_SECONDS = 86400;
+    /** What the native session manager is given when JSSE asks for "no time limit". */
+    private static final long UNLIMITED_TIMEOUT_SECONDS = 10L * 365 * 24 * 3600;
+
+    /** A native session a client may offer again, together with the session it stems from. */
+    private static final class Resumable {
+        final long handle;
+        final HiTlsSession session;
+
+        Resumable(long handle, HiTlsSession session) {
+            this.handle = handle;
+            this.session = session;
+        }
+    }
+
+    private final boolean dtls;
+    private final boolean server;
+    private final Map<ByteBuffer, HiTlsSession> sessionsById = new LinkedHashMap<>();
+    private final Map<String, Resumable> resumableByPeer = new LinkedHashMap<>(16, 0.75f, true);
+
+    private long config;
+    private boolean closed;
+    private int cacheSize = DEFAULT_CACHE_SIZE;
+    private int timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
+
+    HiTlsSessionContext(boolean dtls, boolean server) {
+        this.dtls = dtls;
+        this.server = server;
+    }
+
+    /** Returns the native configuration for connections of this side, creating it on first use. */
+    synchronized long nativeConfig() throws SSLException {
+        if (closed) {
+            throw new IllegalStateException("SSLContext has been released");
+        }
+        if (config == 0) {
+            long created = TlsNative.configNew(dtls, server);
+            try {
+                applyLimits(created);
+            } catch (SSLException | RuntimeException e) {
+                TlsNative.configFree(created);
+                throw e;
+            }
+            config = created;
+        }
+        return config;
+    }
+
+    private void applyLimits(long target) throws SSLException {
+        if (!server) {
+            return;
+        }
+        TlsNative.configSetSessionCacheSize(target, cacheSize);
+        TlsNative.configSetSessionTimeout(target, timeoutSeconds == 0 ? UNLIMITED_TIMEOUT_SECONDS : timeoutSeconds);
+    }
+
+    // ---- used by the engine ------------------------------------------------------------------
+
+    static String peerKey(String host, int port) {
+        if (host == null || host.isEmpty() || port < 0) {
+            return null;
+        }
+        return host.toLowerCase(Locale.ROOT) + ':' + port;
+    }
+
+    /** Makes an established session visible through {@link #getSession} and {@link #getIds}. */
+    synchronized void register(HiTlsSession session) {
+        byte[] id = session.getId();
+        if (closed || id.length == 0) {
+            return;
+        }
+        sessionsById.put(ByteBuffer.wrap(id), session);
+        trim();
+    }
+
+    /**
+     * Stores a native session for later resumption with the same peer.
+     *
+     * @return true if the context took ownership of {@code handle}
+     */
+    synchronized boolean putResumable(String peerKey, long handle, HiTlsSession session) {
+        if (closed || peerKey == null || handle == 0 || session == null) {
+            return false;
+        }
+        Resumable old = resumableByPeer.put(peerKey, new Resumable(handle, session));
+        if (old != null) {
+            TlsNative.sessionFree(old.handle);
+        }
+        trim();
+        return true;
+    }
+
+    /**
+     * Offers the session cached for a peer on a new connection. The connection must not have been
+     * given its server name yet.
+     *
+     * <p>A resumed handshake does not show the peer certificate to the trust manager again, so a
+     * session is only offered if that would have checked the same things: the connection asks for
+     * no endpoint identification or for the one the session went through, and it names the same
+     * server.</p>
+     *
+     * @param serverName the host name the connection is going to send as server_name, or null
+     * @param namedBySession whether the stack takes the server_name of the ClientHello from the
+     *                       offered session instead of the connection, which it does if the highest
+     *                       version of the connection is below (D)TLS 1.3
+     * @return the session the offer stems from, or null if nothing was offered
+     */
+    synchronized HiTlsSession offerResumable(long conn, String peerKey, SSLParametersImpl params,
+            String serverName, boolean namedBySession) throws SSLException {
+        if (closed || peerKey == null) {
+            return null;
+        }
+        Resumable entry = resumableByPeer.get(peerKey);
+        if (entry == null) {
+            return null;
+        }
+        if (!entry.session.isValid() || !TlsNative.sessionIsResumable(entry.handle)) {
+            resumableByPeer.remove(peerKey);
+            TlsNative.sessionFree(entry.handle);
+            return null;
+        }
+        if (!HiTlsProtocol.contains(params.enabledProtocols, entry.session.getProtocol())
+                || !contains(params.enabledCipherSuites, entry.session.getCipherSuite())) {
+            return null;
+        }
+        String identification = params.endpointIdentificationAlgorithm;
+        if (identification != null && !identification.isEmpty()
+                && !identification.equalsIgnoreCase(entry.session.getIdentificationAlgorithm())) {
+            return null;
+        }
+        String sessionServerName = HiTlsEngine.hostNameOf(entry.session.getRequestedServerNames());
+        if (serverName == null ? sessionServerName != null : !serverName.equalsIgnoreCase(sessionServerName)) {
+            return null;
+        }
+        TlsNative.connSetSession(conn, entry.handle);
+        if (namedBySession && !sameHostName(serverName, TlsNative.connGetServerName(conn))) {
+            // The stack keeps the name with a session only if the server acknowledged it. Offering
+            // this one would leave the server_name extension out of the ClientHello.
+            TlsNative.connSetSession(conn, 0);
+            return null;
+        }
+        return entry.session;
+    }
+
+    private static boolean sameHostName(String expected, byte[] actual) {
+        if (expected == null || actual == null) {
+            return expected == null && actual == null;
+        }
+        return expected.equalsIgnoreCase(new String(actual, StandardCharsets.US_ASCII));
+    }
+
+    private static boolean contains(String[] values, String value) {
+        for (String candidate : values) {
+            if (candidate.equals(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Drops a session that was invalidated. */
+    synchronized void remove(HiTlsSession session) {
+        sessionsById.values().remove(session);
+        Iterator<Resumable> it = resumableByPeer.values().iterator();
+        while (it.hasNext()) {
+            Resumable entry = it.next();
+            if (entry.session == session) {
+                it.remove();
+                TlsNative.sessionFree(entry.handle);
+            }
+        }
+    }
+
+    synchronized boolean isExpired(SSLSession session) {
+        return timeoutSeconds != 0
+            && System.currentTimeMillis() - session.getCreationTime() > timeoutSeconds * 1000L;
+    }
+
+    private void trim() {
+        if (cacheSize == 0) {
+            return;
+        }
+        Iterator<HiTlsSession> sessions = sessionsById.values().iterator();
+        while (sessionsById.size() > cacheSize && sessions.hasNext()) {
+            sessions.next();
+            sessions.remove();
+        }
+        Iterator<Resumable> resumables = resumableByPeer.values().iterator();
+        while (resumableByPeer.size() > cacheSize && resumables.hasNext()) {
+            TlsNative.sessionFree(resumables.next().handle);
+            resumables.remove();
+        }
+    }
+
+    // ---- SSLSessionContext -------------------------------------------------------------------
+
+    @Override
+    public synchronized SSLSession getSession(byte[] sessionId) {
+        if (sessionId == null) {
+            throw new NullPointerException("sessionId");
+        }
+        HiTlsSession session = sessionsById.get(ByteBuffer.wrap(sessionId));
+        return session != null && session.isValid() ? session : null;
+    }
+
+    @Override
+    public synchronized Enumeration<byte[]> getIds() {
+        List<byte[]> ids = new ArrayList<>();
+        for (HiTlsSession session : new ArrayList<>(sessionsById.values())) {
+            if (session.isValid()) {
+                ids.add(session.getId());
+            }
+        }
+        return Collections.enumeration(ids);
+    }
+
+    @Override
+    public synchronized void setSessionTimeout(int seconds) {
+        if (seconds < 0) {
+            throw new IllegalArgumentException("Session timeout must not be negative");
+        }
+        timeoutSeconds = seconds;
+        if (config != 0) {
+            try {
+                applyLimits(config);
+            } catch (SSLException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    @Override
+    public synchronized int getSessionTimeout() {
+        return timeoutSeconds;
+    }
+
+    @Override
+    public synchronized void setSessionCacheSize(int size) {
+        if (size < 0) {
+            throw new IllegalArgumentException("Session cache size must not be negative");
+        }
+        cacheSize = size;
+        trim();
+        if (config != 0) {
+            try {
+                applyLimits(config);
+            } catch (SSLException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    @Override
+    public synchronized int getSessionCacheSize() {
+        return cacheSize;
+    }
+
+    /** Releases the native state. Connections created earlier keep their own reference. */
+    synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        for (Resumable entry : resumableByPeer.values()) {
+            TlsNative.sessionFree(entry.handle);
+        }
+        resumableByPeer.clear();
+        sessionsById.clear();
+        if (config != 0) {
+            TlsNative.configFree(config);
+            config = 0;
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void finalize() throws Throwable {
+        try {
+            close();
+        } finally {
+            super.finalize();
+        }
+    }
+}

@@ -277,6 +277,15 @@ public final class HiTls4jProvider extends Provider {
         put("Alg.Alias.KeyPairGenerator.XMSS^MT", "XMSSMT");
         put("Alg.Alias.KeyFactory.XMSS^MT", "XMSSMT");
         put("Alg.Alias.AlgorithmParameters.XMSS^MT", "XMSSMT");
+
+        // JSSE: TLS 1.2/1.3 and DTLS 1.2/1.3 on top of the openHiTLS protocol stack
+        put("SSLContext.TLS", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLS");
+        put("SSLContext.TLSv1.2", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLSv12");
+        put("SSLContext.TLSv1.3", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLSv13");
+        put("SSLContext.DTLS", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLS");
+        put("SSLContext.DTLSv1.2", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLSv12");
+        put("SSLContext.DTLSv1.3", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLSv13");
+        put("SSLContext.Default", "org.openhitls.crypto.jsse.HiTlsContextSpi$Default");
     }
 
     private void registerSecureRandom(String algorithm, Class<? extends DRBG> implementation) {
