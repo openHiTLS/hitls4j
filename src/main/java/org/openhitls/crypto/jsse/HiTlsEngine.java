@@ -87,8 +87,12 @@ final class HiTlsEngine extends SSLEngine {
 
     private static final SecureRandom SESSION_ID_RANDOM = new SecureRandom();
 
-    /** Key types asked for in turn; the first alias found per type is installed. */
-    private static final String[] KEY_TYPES = {"EC", "RSA", "RSASSA-PSS", "EdDSA", "Ed25519"};
+    /**
+     * Key types asked for in turn; the first alias found per type is installed. A client hands the
+     * list to its key manager as an order of preference, so ML-DSA, which only (D)TLS 1.3 peers
+     * can verify, comes last.
+     */
+    private static final String[] KEY_TYPES = {"EC", "RSA", "RSASSA-PSS", "EdDSA", "Ed25519", "ML-DSA"};
 
     /** A certificate chain that was handed to the stack. */
     private static final class Identity {
@@ -1201,7 +1205,7 @@ final class HiTlsEngine extends SSLEngine {
         } else {
             String algorithm = chain[0].getPublicKey().getAlgorithm();
             authType = "RSA".equals(algorithm) || "EC".equals(algorithm) || "RSASSA-PSS".equals(algorithm)
-                ? algorithm : "UNKNOWN";
+                || "ML-DSA".equals(algorithm) ? algorithm : "UNKNOWN";
         }
         X509TrustManager trustManager = context.trustManager;
         if (trustManager instanceof X509ExtendedTrustManager) {

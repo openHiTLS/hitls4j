@@ -61,6 +61,11 @@ final class TestPki {
     static final char[] PASSWORD = "changeit".toCharArray();
     static final String EC = "EC";
     static final String RSA = "RSA";
+    /** Parameter sets of ML-DSA (FIPS 204); see {@link #hasMlDsa()}. */
+    static final String ML_DSA_44 = "ML-DSA-44";
+    static final String ML_DSA_65 = "ML-DSA-65";
+    static final String ML_DSA_87 = "ML-DSA-87";
+    private static final String ML_DSA = "ML-DSA";
 
     private static final long HOUR = 3_600_000L;
     private static final long DAY = 24 * HOUR;
@@ -203,6 +208,22 @@ final class TestPki {
         return new Identity(keyPair.getPrivate(), chain);
     }
 
+    /**
+     * Whether the runtime can make ML-DSA keys and certificates. The JCA of the JDK has ML-DSA from
+     * Java 24 on, and some builds of older releases carry it too. The ML-DSA keys of this provider
+     * have no PKCS #8 encoding and cannot be used for certificates.
+     */
+    static boolean hasMlDsa() {
+        try {
+            KeyPair keyPair = KeyPairGenerator.getInstance(ML_DSA_65).generateKeyPair();
+            Signature.getInstance(ML_DSA);
+            return "PKCS#8".equals(keyPair.getPrivate().getFormat())
+                && "X.509".equals(keyPair.getPublic().getFormat());
+        } catch (GeneralSecurityException | RuntimeException e) {
+            return false;
+        }
+    }
+
     static KeyPair generateKeyPair(String algorithm) {
         try {
             KeyPairGenerator generator = KeyPairGenerator.getInstance(algorithm);
@@ -221,16 +242,26 @@ final class TestPki {
             PrivateKey issuerKey, boolean ca, String[] dnsNames, String[] ipAddresses, long notBefore,
             long notAfter) {
         try {
-            boolean ecIssuer = EC.equals(issuerKey.getAlgorithm());
-            byte[] signatureAlgorithm = ecIssuer ? seq(oid("1.2.840.10045.4.3.2"))
-                : seq(oid("1.2.840.113549.1.1.11"), der(0x05, new byte[0]));
+            String signatureName;
+            byte[] signatureAlgorithm;
+            if (EC.equals(issuerKey.getAlgorithm())) {
+                signatureName = "SHA256withECDSA";
+                signatureAlgorithm = seq(oid("1.2.840.10045.4.3.2"));
+            } else if (RSA.equals(issuerKey.getAlgorithm())) {
+                signatureName = "SHA256withRSA";
+                signatureAlgorithm = seq(oid("1.2.840.113549.1.1.11"), der(0x05, new byte[0]));
+            } else {
+                // ML-DSA: the signature is identified by the algorithm identifier of the key.
+                signatureName = ML_DSA;
+                signatureAlgorithm = keyAlgorithmIdentifier(issuerKey);
+            }
 
             ByteArrayOutputStream extensions = new ByteArrayOutputStream();
             if (ca) {
                 extensions.write(extension("2.5.29.19", true, seq(der(0x01, new byte[] {(byte) 0xff}))));
                 // keyCertSign | cRLSign
                 extensions.write(extension("2.5.29.15", true, der(0x03, new byte[] {0x01, 0x06})));
-            } else if (EC.equals(subjectKey.getAlgorithm())) {
+            } else if (!RSA.equals(subjectKey.getAlgorithm())) {
                 // digitalSignature
                 extensions.write(extension("2.5.29.15", true, der(0x03, new byte[] {0x07, (byte) 0x80})));
             } else {
@@ -262,7 +293,7 @@ final class TestPki {
                 subjectKey.getEncoded(),
                 der(0xa3, der(0x30, extensions.toByteArray())));
 
-            Signature signer = Signature.getInstance(ecIssuer ? "SHA256withECDSA" : "SHA256withRSA");
+            Signature signer = Signature.getInstance(signatureName);
             signer.initSign(issuerKey);
             signer.update(tbs);
             byte[] signature = signer.sign();
@@ -430,6 +461,30 @@ final class TestPki {
     }
 
     // ---- DER ---------------------------------------------------------------------------------
+
+    /** The AlgorithmIdentifier of a PKCS #8 encoded key: the element after the version. */
+    private static byte[] keyAlgorithmIdentifier(PrivateKey key) {
+        byte[] encoded = key.getEncoded();
+        int at = 1 + lengthOctets(encoded, 1);
+        at += 1 + lengthOctets(encoded, at + 1) + contentLength(encoded, at + 1);
+        int end = at + 1 + lengthOctets(encoded, at + 1) + contentLength(encoded, at + 1);
+        return java.util.Arrays.copyOfRange(encoded, at, end);
+    }
+
+    private static int lengthOctets(byte[] der, int at) {
+        return (der[at] & 0x80) == 0 ? 1 : 1 + (der[at] & 0x7f);
+    }
+
+    private static int contentLength(byte[] der, int at) {
+        if ((der[at] & 0x80) == 0) {
+            return der[at];
+        }
+        int length = 0;
+        for (int i = 1; i <= (der[at] & 0x7f); i++) {
+            length = (length << 8) | (der[at + i] & 0xff);
+        }
+        return length;
+    }
 
     private static byte[] extension(String oid, boolean critical, byte[] value) {
         return critical ? seq(oid(oid), der(0x01, new byte[] {(byte) 0xff}), der(0x04, value))

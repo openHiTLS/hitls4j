@@ -48,6 +48,7 @@ final class HiTlsSession extends ExtendedSSLSession {
      * schemes the stack accepts by default are listed.
      */
     private static final String[] SIGNATURE_ALGORITHMS = {
+        "ML-DSA-44", "ML-DSA-65", "ML-DSA-87",
         "SHA256withECDSA", "SHA384withECDSA", "SHA512withECDSA",
         "Ed25519", "EdDSA",
         "RSASSA-PSS",

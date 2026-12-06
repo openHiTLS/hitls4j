@@ -614,7 +614,7 @@ General:
   `ProviderConfig.loadProvider(...)` is not used by the protocol stack.
 - The private key returned by the key manager is handed to openHiTLS in PKCS#8 form, so
   `PrivateKey.getEncoded()` must return it. Keys that cannot be exported are not supported.
-  RSA and EC keys are covered by the tests.
+  RSA, EC and ML-DSA keys are covered by the tests.
 - The `SecureRandom` passed to `SSLContext.init` is ignored; openHiTLS uses its own DRBG.
 - TLCP, PSK and CCM_8 cipher suites are not exposed.
 - Renegotiation is not supported.
@@ -626,6 +626,23 @@ General:
   `jdk.tls.namedGroups` system property are not evaluated.
 - `SSLSession.getPeerCertificateChain()` (the deprecated `javax.security.cert` API) is not supported.
 - An `SSLContext` throws `IllegalStateException` if it is used before `init`.
+
+Post-quantum:
+
+- Key exchange: the default groups of openHiTLS start with the hybrid group X25519MLKEM768, and a
+  client sends key shares for it and for x25519. Two endpoints of this provider agree on the
+  hybrid group in TLS 1.3 and in DTLS 1.3, and so does a peer that knows it. A peer without it,
+  such as SunJSSE of JDK 21, takes x25519. The other hybrid groups of openHiTLS
+  (SecP256r1MLKEM768, SecP384r1MLKEM1024) are not in its default list and cannot be selected.
+- Certificates: ML-DSA-44, ML-DSA-65 and ML-DSA-87 keys can be used in TLS 1.3 and DTLS 1.3, for
+  the server and for client authentication. (D)TLS 1.2 has no signature scheme for them. A key
+  manager is asked for the key type `ML-DSA` after the classic types. A server that holds an
+  ML-DSA certificate next to an EC or RSA one presents it only to a client that offers the
+  ML-DSA signature schemes.
+- The keys and the certificate path checks come from the JCA of the runtime. The JDK has ML-DSA
+  from Java 24 on, and some update releases of older versions carry it as well (seen with
+  OpenJDK 21.0.13 and 17.0.21). The `ML-DSA` keys of this provider have no PKCS#8 encoding and
+  cannot be used for TLS.
 
 Session resumption:
 
@@ -658,7 +675,16 @@ Interoperability:
 
 - The tests run both directions against the JDK's own provider (SunJSSE of JDK 8, 17 and 21):
   TLS 1.3 and TLS 1.2 with engines, sockets and HTTPS, and DTLS 1.2. SunJSSE has no DTLS 1.3, and
-  no DTLS at all in Java 8, so DTLS 1.3 is tested between two openHiTLS endpoints only.
+  no DTLS at all in Java 8, so the test suite runs DTLS 1.3 between two openHiTLS endpoints only.
+- Run by hand, outside the test suite, with this provider in both roles: DTLS 1.3 and DTLS 1.2
+  against NSS 3.98 (x25519, secp256r1 and secp384r1, with a HelloRetryRequest from either side,
+  ECDSA and RSA certificates, client authentication, the three cipher suites of TLS 1.3); DTLS 1.2
+  against OpenSSL 3.0; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768, and against
+  OpenSSL 3.5 with ML-DSA certificates. NSS 3.98 has neither the hybrid group nor ML-DSA, so in
+  DTLS 1.3 these two were exercised between openHiTLS endpoints only.
+- A server that openHiTLS sets up for all DTLS versions sends its HelloVerifyRequest under the
+  DTLCP version 0x0101 when the library is built with DTLCP. OpenSSL drops such a record and NSS
+  rejects it, so the provider puts DTLS 1.0 into these records, as RFC 6347, section 4.2.1 asks.
 - A TLS 1.3 client on openHiTLS sends an alert unencrypted if it is raised while the server's
   first flight is being processed, for example when the server certificate is rejected. Another
   implementation on the server side may then report a decryption error instead of the alert.

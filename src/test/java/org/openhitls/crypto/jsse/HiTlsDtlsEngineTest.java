@@ -142,6 +142,33 @@ public class HiTlsDtlsEngineTest extends BaseTest {
         assertTrue(pair.server.isInboundDone() && pair.server.isOutboundDone());
     }
 
+    /**
+     * A DTLS 1.2 server answers the first ClientHello with a HelloVerifyRequest. RFC 6347, 4.2.1 wants
+     * DTLS 1.0 as its version; OpenSSL drops the record and NSS rejects the message when the record
+     * header or server_version carry a version that is not a DTLS version.
+     */
+    @Test
+    public void helloVerifyRequestCarriesDtlsVersion() throws Exception {
+        EnginePair pair = pair(DTLS12);
+        List<byte[]> fromServer = new ArrayList<>();
+        pair.toClient.setFilter((index, packet) -> {
+            fromServer.add(packet.clone());
+            return true;
+        });
+        pair.handshake();
+        assertEquals(DTLS12, pair.client.getSession().getProtocol());
+        byte[] first = fromServer.get(0);
+        assertEquals("content type handshake", 22, first[0]);
+        assertEquals("record version", 0xfeff, ((first[1] & 0xff) << 8) | (first[2] & 0xff));
+        assertEquals("epoch", 0, ((first[3] & 0xff) << 8) | (first[4] & 0xff));
+        assertEquals("hello_verify_request", 3, first[13]);
+        assertEquals("server_version", 0xfeff, ((first[25] & 0xff) << 8) | (first[26] & 0xff));
+        for (byte[] packet : fromServer) {
+            // Later records carry the negotiated version.
+            assertEquals("version major of " + Arrays.toString(Arrays.copyOf(packet, 13)), 0xfe, packet[1] & 0xff);
+        }
+    }
+
     @Test
     public void serverLimitedToDtls12() throws Exception {
         EnginePair pair = pair(null);

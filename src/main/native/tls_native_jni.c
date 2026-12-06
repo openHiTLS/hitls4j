@@ -92,6 +92,18 @@
 #define OUT_QUEUE_KEEP_LIMIT (64 * 1024)
 #define MAX_CIPHER_SUITES 256
 
+/* DTLS record layout, RFC 6347 section 4.1 and 4.2.2. */
+#define DTLS_RECORD_HEADER_LEN 13
+#define DTLS_HANDSHAKE_HEADER_LEN 12
+/* The first byte of a DTLS 1.3 ciphertext record is 001xxxxx, above every content type. */
+#define DTLS13_CIPHERTEXT_FIRST_BYTE 0x20
+#define REC_HANDSHAKE 22
+#define HS_HELLO_VERIFY_REQUEST 3
+#define DTLS10_VERSION_MAJOR 0xfe
+#define DTLS10_VERSION_MINOR 0xff
+/* Both bytes of the DTLCP version 0x0101. */
+#define DTLCP_VERSION_BYTE 0x01
+
 typedef struct Datagram {
     struct Datagram *next;
     uint32_t len;
@@ -321,6 +333,45 @@ static bool OutQueueAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
     return true;
 }
 
+/*
+ * A configuration made by HITLS_CFG_NewDTLSConfig also admits DTLCP when the library is built with
+ * it, and a server then answers the first ClientHello under the DTLCP version (0x0101), both in
+ * the record header and in HelloVerifyRequest.server_version. OpenSSL drops such a record and NSS
+ * rejects the message, so a DTLS 1.2 handshake with either never gets past the cookie exchange.
+ * This provider does not offer DTLCP, so the records a server sends before the version is
+ * negotiated get the version RFC 6347, section 4.2.1 asks for: DTLS 1.0. The HelloVerifyRequest
+ * is not part of the handshake transcript, nothing else depends on the value.
+ */
+static void UseDtlsVersionBeforeNegotiation(uint8_t *data, uint32_t len)
+{
+    uint32_t at = 0;
+    while (len - at >= DTLS_RECORD_HEADER_LEN) {
+        uint8_t *record = data + at;
+        if (record[0] >= DTLS13_CIPHERTEXT_FIRST_BYTE) {
+            return;
+        }
+        uint32_t recordLen = ((uint32_t)record[11] << 8) | record[12];
+        if (recordLen > len - at - DTLS_RECORD_HEADER_LEN) {
+            return;
+        }
+        bool firstEpoch = record[3] == 0 && record[4] == 0;
+        if (firstEpoch && record[1] == DTLCP_VERSION_BYTE && record[2] == DTLCP_VERSION_BYTE) {
+            record[1] = DTLS10_VERSION_MAJOR;
+            record[2] = DTLS10_VERSION_MINOR;
+            /* server_version opens the message; it is in this record when the fragment starts at 0. */
+            uint8_t *message = record + DTLS_RECORD_HEADER_LEN;
+            if (record[0] == REC_HANDSHAKE && recordLen >= DTLS_HANDSHAKE_HEADER_LEN + 2 &&
+                message[0] == HS_HELLO_VERIFY_REQUEST && message[6] == 0 && message[7] == 0 && message[8] == 0 &&
+                message[DTLS_HANDSHAKE_HEADER_LEN] == DTLCP_VERSION_BYTE &&
+                message[DTLS_HANDSHAKE_HEADER_LEN + 1] == DTLCP_VERSION_BYTE) {
+                message[DTLS_HANDSHAKE_HEADER_LEN] = DTLS10_VERSION_MAJOR;
+                message[DTLS_HANDSHAKE_HEADER_LEN + 1] = DTLS10_VERSION_MINOR;
+            }
+        }
+        at += DTLS_RECORD_HEADER_LEN + recordLen;
+    }
+}
+
 static bool DatagramAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
 {
     Datagram *node = (Datagram *)malloc(sizeof(Datagram) + len);
@@ -330,6 +381,9 @@ static bool DatagramAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
     node->next = NULL;
     node->len = len;
     memcpy(node->data, data, len);
+    if (!conn->isClient) {
+        UseDtlsVersionBeforeNegotiation(node->data, len);
+    }
     if (conn->dgramTail == NULL) {
         conn->dgramHead = node;
     } else {
