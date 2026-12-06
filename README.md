@@ -606,6 +606,9 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
   limit (at least 208 bytes). The setter came with Java 9; on Java 8 the limit cannot be changed.
 - Retransmission is driven by the timer of openHiTLS. If no datagram arrives while the handshake
   status is `NEED_UNWRAP`, call `wrap`: once the timer has expired it produces the last flight again.
+- Nothing acknowledges the last flight of a DTLS 1.2 handshake. A peer that did not get it sends
+  its Finished again, and `unwrap` then reports `NEED_WRAP` although the handshake of this side is
+  over: call `wrap`, as for any other handshake status, and send the datagrams it produces.
 
 ### Key Exchange Groups (JSSE)
 
@@ -731,7 +734,7 @@ Interoperability:
   ML-DSA certificates. NSS 3.98 has neither a hybrid group nor ML-DSA, and OpenSSL 3.5 has no
   DTLS 1.3, so in DTLS 1.3 the hybrid groups and ML-DSA were exercised between openHiTLS
   endpoints only.
-- DTLS 1.2 with other implementations needs two corrections to what openHiTLS (seen at commit
+- DTLS 1.2 with other implementations needs three corrections to what openHiTLS (seen at commit
   0ca993d) puts on the wire or leaves out. The provider makes them outside the stack, and each of
   them steps aside once the stack does it by itself:
   - A server that openHiTLS sets up for all DTLS versions sends its HelloVerifyRequest under the
@@ -740,6 +743,11 @@ Interoperability:
   - A server that has DTLS 1.3 enabled as well does not answer the ClientHello that a DTLS 1.2
     client sends again after it lost the HelloVerifyRequest. The provider sends the
     HelloVerifyRequest again.
+  - The side that sent the last flight of a DTLS 1.2 handshake (the server, or the client of a
+    resumed session) answers a repeated Finished of the peer only for about a second after its
+    previous flight. A peer that waits a second before it repeats anything, as OpenSSL does, would
+    never complete a handshake whose last flight was lost. The provider keeps that flight and sends
+    it again; see the note on `NEED_WRAP` under "Using DTLS".
 - A TLS 1.3 client on openHiTLS sends an alert unencrypted if it is raised while the server's
   first flight is being processed, for example when the server certificate is rejected. Another
   implementation on the server side may then report a decryption error instead of the alert.

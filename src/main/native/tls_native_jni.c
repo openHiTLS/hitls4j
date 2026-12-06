@@ -104,6 +104,8 @@
 #define DTLS10_VERSION_MINOR 0xff
 /* Both bytes of the DTLCP version 0x0101. */
 #define DTLCP_VERSION_BYTE 0x01
+/* How often the flight that ended a DTLS 1.2 handshake is sent again; a peer gives up earlier. */
+#define LAST_FLIGHT_REPEAT_LIMIT 12
 
 typedef struct Datagram {
     struct Datagram *next;
@@ -141,6 +143,12 @@ typedef struct {
     uint32_t dgramWritten;
     /* The HelloVerifyRequest a server sent last, kept until it sends anything else. */
     Datagram *helloVerify;
+    /* DTLS 1.2: the flight that ended the handshake, if this side sent it; see KeepLastFlight. */
+    Datagram *lastFlight;
+    uint32_t lastFlightRepeats;
+    /* The peer is sending its Finished again, and whether the stack has answered that. */
+    bool peerRepeatsFinished;
+    bool finishedAnswered;
 
     /* Scratch copies of heap ByteBuffer contents. */
     uint8_t *inScratch;
@@ -451,6 +459,134 @@ static void RepeatHelloVerifyRequest(TlsConn *conn)
     Datagram *again = DatagramNew(sent->data, sent->len);
     if (again != NULL) {
         DatagramEnqueue(conn, again);
+    }
+}
+
+static void DatagramListFree(Datagram *node)
+{
+    while (node != NULL) {
+        Datagram *next = node->next;
+        free(node);
+        node = next;
+    }
+}
+
+/* Copies a list of datagrams; NULL if there is nothing to copy or no memory for all of it. */
+static Datagram *DatagramListCopy(const Datagram *node)
+{
+    Datagram *head = NULL;
+    Datagram **link = &head;
+    for (; node != NULL; node = node->next) {
+        *link = DatagramNew(node->data, node->len);
+        if (*link == NULL) {
+            DatagramListFree(head);
+            return NULL;
+        }
+        link = &(*link)->next;
+    }
+    return head;
+}
+
+static void DropLastFlight(TlsConn *conn)
+{
+    DatagramListFree(conn->lastFlight);
+    conn->lastFlight = NULL;
+    conn->peerRepeatsFinished = false;
+}
+
+/*
+ * The flight that ends a DTLS 1.2 handshake is not acknowledged: the side that sent it sends it
+ * again when the peer repeats its own last flight (RFC 6347, section 4.2.4). openHiTLS answers a
+ * repeated Finished only while the timer of its handshake flights has not run out. That timer was
+ * started with the flight before the last one and has the initial value the RFC recommends, so a
+ * peer that waits as long before it repeats anything finds its Finished dropped, and if it has
+ * lost the last flight it never completes its handshake. The datagrams of that flight are
+ * therefore kept and sent again as they were: for the peer that is the flight it has been waiting
+ * for, or a duplicate of it.
+ */
+static void KeepLastFlight(TlsConn *conn, const Datagram *queuedBefore)
+{
+    if (!conn->isDtls) {
+        return;
+    }
+    uint16_t version = 0;
+    if (HITLS_GetNegotiatedVersion(conn->ctx, &version) != HITLS_SUCCESS) {
+        BSL_ERR_ClearError();
+        return;
+    }
+    if (version != HITLS_VERSION_DTLS12) {
+        return;
+    }
+    DropLastFlight(conn);
+    /* What the stack wrote in the call that completed the handshake: the server's flight of a full
+     * handshake, the client's of a resumed one. Without memory for the copy nothing is repeated. */
+    conn->lastFlight = DatagramListCopy(queuedBefore == NULL ? conn->dgramHead : queuedBefore->next);
+    conn->lastFlightRepeats = 0;
+}
+
+/*
+ * True if the datagram holds a handshake record of the epoch that began with the ChangeCipherSpec
+ * of the handshake. Once the handshake is over that is the Finished of the peer again.
+ */
+static bool HasProtectedHandshake(const uint8_t *data, uint32_t len)
+{
+    uint32_t at = 0;
+    while (len - at >= DTLS_RECORD_HEADER_LEN) {
+        const uint8_t *record = data + at;
+        uint32_t recordLen = ((uint32_t)record[11] << 8) | record[12];
+        if (record[0] >= DTLS13_CIPHERTEXT_FIRST_BYTE || recordLen > len - at - DTLS_RECORD_HEADER_LEN) {
+            return false;
+        }
+        if (record[0] == REC_HANDSHAKE && record[3] == 0 && record[4] == 1) {
+            return true;
+        }
+        at += DTLS_RECORD_HEADER_LEN + recordLen;
+    }
+    return false;
+}
+
+/* Before a read after the handshake: notes a peer that is sending its Finished again. */
+static void WatchForRepeatedFinished(TlsConn *conn)
+{
+    if (conn->lastFlight != NULL && conn->in != NULL && HasProtectedHandshake(conn->in, conn->inLen)) {
+        conn->peerRepeatsFinished = true;
+        conn->finishedAnswered = false;
+    }
+}
+
+/* After a read: sends the last flight again if the stack went through such a datagram in silence. */
+static void AnswerRepeatedFinished(TlsConn *conn, bool applicationData, bool stackWrote)
+{
+    if (conn->lastFlight == NULL) {
+        return;
+    }
+    if (applicationData) {
+        /* The peer is past its handshake, so it has the flight. */
+        DropLastFlight(conn);
+        return;
+    }
+    if (!conn->peerRepeatsFinished) {
+        return;
+    }
+    conn->finishedAnswered = conn->finishedAnswered || stackWrote;
+    bool pending = false;
+    if (HITLS_ReadHasPending(conn->ctx, &pending) == HITLS_SUCCESS && pending) {
+        /* The stack takes one record per read and has not seen all of the datagram yet. */
+        return;
+    }
+    conn->peerRepeatsFinished = false;
+    if (conn->finishedAnswered) {
+        return;
+    }
+    Datagram *again = DatagramListCopy(conn->lastFlight);
+    while (again != NULL) {
+        Datagram *next = again->next;
+        again->next = NULL;
+        DatagramEnqueue(conn, again);
+        again = next;
+    }
+    if (++conn->lastFlightRepeats >= LAST_FLIGHT_REPEAT_LIMIT) {
+        DropLastFlight(conn);
     }
 }
 
@@ -1180,6 +1316,7 @@ static void ConnDestroy(JNIEnv *env, TlsConn *conn)
         DatagramPop(conn);
     }
     free(conn->helloVerify);
+    DatagramListFree(conn->lastFlight);
     free(conn->out);
     free(conn->inScratch);
     if (conn->plainScratch != NULL) {
@@ -1590,10 +1727,13 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connDoHandshake
     }
     EnterCall(conn, env, callbacks);
     uint32_t written = conn->dgramWritten;
+    const Datagram *queued = conn->dgramTail;
     int32_t ret = conn->isClient ? HITLS_Connect(conn->ctx) : HITLS_Accept(conn->ctx);
     LeaveCall(conn);
     if (ret == HITLS_REC_NORMAL_RECV_BUF_EMPTY && conn->dgramWritten == written) {
         RepeatHelloVerifyRequest(conn);
+    } else if (ret == HITLS_SUCCESS && conn->dgramWritten != written) {
+        KeepLastFlight(conn, queued);
     }
     uint32_t consumed = conn->inOff;
     ClearInbound(conn);
@@ -1640,6 +1780,8 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connRead(JNIEnv
     }
 
     uint32_t readLen = 0;
+    uint32_t written = conn->dgramWritten;
+    WatchForRepeatedFinished(conn);
     EnterCall(conn, env, callbacks);
     int32_t ret = HITLS_Read(conn->ctx, dst, dstCap, &readLen);
     LeaveCall(conn);
@@ -1659,6 +1801,9 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connRead(JNIEnv
         }
     }
     int32_t status = ResultStatus(env, conn, "HITLS_Read", ret, false);
+    if (status == STATUS_OK || status == STATUS_WANT_READ) {
+        AnswerRepeatedFinished(conn, readLen > 0, conn->dgramWritten != written);
+    }
     return status < 0 ? 0 : PackResult(status, consumed, readLen);
 }
 

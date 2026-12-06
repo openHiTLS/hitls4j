@@ -477,6 +477,94 @@ public class HiTlsDtlsEngineTest extends BaseTest {
         }
     }
 
+    /** True if the datagram holds the ChangeCipherSpec of a DTLS 1.2 handshake. */
+    private static boolean hasChangeCipherSpec(byte[] datagram) {
+        int at = 0;
+        while (at + 13 <= datagram.length) {
+            boolean firstEpoch = datagram[at + 3] == 0 && datagram[at + 4] == 0;
+            if (datagram[at] == 20 && firstEpoch) {
+                return true;
+            }
+            at += 13 + (((datagram[at + 11] & 0xff) << 8) | (datagram[at + 12] & 0xff));
+        }
+        return false;
+    }
+
+    private static int withChangeCipherSpec(List<byte[]> datagrams) {
+        int count = 0;
+        for (byte[] datagram : datagrams) {
+            if (hasChangeCipherSpec(datagram)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Loses the first datagram that holds a ChangeCipherSpec and delivers every other one. */
+    private static EnginePair.Filter firstChangeCipherSpecIsLost() {
+        boolean[] lost = new boolean[1];
+        return (index, datagram) -> {
+            if (lost[0] || !hasChangeCipherSpec(datagram)) {
+                return true;
+            }
+            lost[0] = true;
+            return false;
+        };
+    }
+
+    /**
+     * Nothing acknowledges the flight that ends a DTLS 1.2 handshake. The side that sent it is done with its
+     * handshake and sends the flight again when the peer repeats its own last flight (RFC 6347, 4.2.4).
+     * After a full handshake that side is the server.
+     */
+    @Test
+    public void lostLastFlightOfTheServerIsSentAgain() throws Exception {
+        for (boolean serverWithDtls13 : new boolean[] {true, false}) {
+            EnginePair pair = pair(DTLS12);
+            if (!serverWithDtls13) {
+                pair.server.setEnabledProtocols(new String[] {DTLS12});
+            }
+            List<byte[]> fromServer = new ArrayList<>();
+            pair.toClient.captureTo(fromServer);
+            pair.toClient.setFilter(firstChangeCipherSpecIsLost());
+            pair.handshake();
+            assertEquals(DTLS12, pair.client.getSession().getProtocol());
+            assertEquals(DTLS12, pair.server.getSession().getProtocol());
+            assertEquals(HandshakeStatus.NOT_HANDSHAKING, pair.server.getHandshakeStatus());
+            assertRoundTrip(pair, 100);
+            // The flight that was lost and the one for the Finished the client sent again.
+            assertEquals("last flights of a server " + (serverWithDtls13 ? "with" : "without") + " DTLS 1.3",
+                2, withChangeCipherSpec(fromServer));
+        }
+    }
+
+    /** After a resumed handshake the client is the side that sent the last flight. */
+    @Test
+    public void lostLastFlightOfTheClientIsSentAgain() throws Exception {
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("DTLS", null, trust.asArray());
+        SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+
+        EnginePair first = EnginePair.dtls(clientContext, serverContext);
+        first.client.setEnabledProtocols(new String[] {DTLS12});
+        first.handshake();
+        assertEquals(1, trust.serverChecks.get());
+        first.close(first.client);
+
+        EnginePair second = EnginePair.dtls(clientContext, serverContext);
+        second.client.setEnabledProtocols(new String[] {DTLS12});
+        List<byte[]> fromClient = new ArrayList<>();
+        second.toServer.captureTo(fromClient);
+        second.toServer.setFilter(firstChangeCipherSpecIsLost());
+        second.handshake();
+        assertEquals("resumed: the trust manager is not asked again", 1, trust.serverChecks.get());
+        assertEquals(DTLS12, second.server.getSession().getProtocol());
+        assertEquals(HandshakeStatus.NOT_HANDSHAKING, second.client.getHandshakeStatus());
+        assertRoundTrip(second, 100);
+        // The flight that was lost and the one for the Finished the server sent again.
+        assertEquals(2, withChangeCipherSpec(fromClient));
+    }
+
     @Test
     public void duplicatedAndReorderedApplicationData() throws Exception {
         for (String protocol : new String[] {DTLS13, DTLS12}) {
