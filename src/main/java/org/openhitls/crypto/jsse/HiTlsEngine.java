@@ -679,7 +679,7 @@ final class HiTlsEngine extends SSLEngine {
         } while (status == TlsNative.STATUS_WANT_READ && consumed == 0 && pendingOutbound() == 0
             && hasBufferedInbound() && ++rounds < MAX_NATIVE_ROUNDS);
         // A datagram is atomic: whatever the stack did not look at is dropped with it.
-        int taken = dtls ? length : consumed;
+        int taken = consumed;
         Buffers.advance(src, taken);
 
         while (status == TlsNative.STATUS_WANT_READ && pendingOutbound() == 0 && hasBufferedInbound()
@@ -797,7 +797,7 @@ final class HiTlsEngine extends SSLEngine {
             ByteBuffer dst = dsts[index];
             long result = nativeRead(src, inputLength, dst);
             if (inputLength > 0) {
-                int taken = dtls ? inputLength : TlsNative.consumed(result);
+                int taken = TlsNative.consumed(result);
                 Buffers.advance(src, taken);
                 totalConsumed += taken;
                 inputLength = 0;

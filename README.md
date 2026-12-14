@@ -1,5 +1,7 @@
 # HiTLS4J
 
+English | [简体中文](README-zh.md)
+
 HiTLS4J is a Java Cryptography Extension (JCE) provider that wraps the native openHiTLS cryptographic library. It provides a complete implementation of the JCE API, allowing Java applications to use the cryptographic algorithms provided by openHiTLS through standard Java security interfaces.
 
 The provider also implements JSSE (`SSLContext`) on top of the openHiTLS protocol stack, so TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2 are available through the standard `javax.net.ssl` API.
