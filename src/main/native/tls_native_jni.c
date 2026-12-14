@@ -1226,7 +1226,12 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEn
         ThrowHitlsError(env, NULL, "HITLS_CFG_NewConfig", BSL_ERR_PeekLastError(), false);
         return 0;
     }
-    int32_t ret = HITLS_CFG_SetCertVerifyCb(config, VerifyCallback, NULL);
+    uint32_t cacheMode = server ? HITLS_SESS_CACHE_SERVER
+        : (HITLS_SESS_CACHE_CLIENT | HITLS_SESS_DISABLE_INTERNAL_STORE);
+    int32_t ret = HITLS_CFG_SetSessionCacheMode(config, cacheMode);
+    if (ret == HITLS_SUCCESS) {
+        ret = HITLS_CFG_SetCertVerifyCb(config, VerifyCallback, NULL);
+    }
     if (ret == HITLS_SUCCESS) {
         ret = HITLS_CFG_SetNewSessionCb(config, NewSessionCallback);
     }

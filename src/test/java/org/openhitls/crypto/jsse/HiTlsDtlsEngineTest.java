@@ -143,9 +143,11 @@ public class HiTlsDtlsEngineTest extends BaseTest {
     }
 
     /**
-     * A DTLS 1.2 server answers the first ClientHello with a HelloVerifyRequest. RFC 6347, 4.2.1 wants
-     * DTLS 1.0 as its version; OpenSSL drops the record and NSS rejects the message when the record
-     * header or server_version carry a version that is not a DTLS version.
+     * A DTLS server answers the first ClientHello with a HelloVerifyRequest. RFC 6347, 4.2.1 wants
+     * DTLS 1.0 as its version. A server that also has DTLS 1.3 enabled sends the record under DTLS
+     * 1.2, which openHiTLS does, but keeps DTLS 1.0 in server_version. OpenSSL drops the record and
+     * NSS rejects the message when the record header or server_version carry a version that is not a
+     * DTLS version.
      */
     @Test
     public void helloVerifyRequestCarriesDtlsVersion() throws Exception {
@@ -159,7 +161,7 @@ public class HiTlsDtlsEngineTest extends BaseTest {
         assertEquals(DTLS12, pair.client.getSession().getProtocol());
         byte[] first = fromServer.get(0);
         assertEquals("content type handshake", 22, first[0]);
-        assertEquals("record version", 0xfeff, ((first[1] & 0xff) << 8) | (first[2] & 0xff));
+        assertEquals("record version", 0xfefd, ((first[1] & 0xff) << 8) | (first[2] & 0xff));
         assertEquals("epoch", 0, ((first[3] & 0xff) << 8) | (first[4] & 0xff));
         assertEquals("hello_verify_request", 3, first[13]);
         assertEquals("server_version", 0xfeff, ((first[25] & 0xff) << 8) | (first[26] & 0xff));
