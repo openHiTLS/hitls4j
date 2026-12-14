@@ -172,13 +172,35 @@
                                 <arg value="-o"/>
                                 <arg value="${project.build.directory}/native/crypto_native_jni.o"/>
                             </exec>
+                            <!-- Compile the TLS/DTLS (JSSE) JNI code -->
+                            <exec executable="gcc" failonerror="true">
+                                <arg value="-c"/>
+                                <arg value="-fPIC"/>
+                                <arg value="-Wall"/>
+                                <arg value="-Werror"/>
+                                <arg value="-I${resolved.jni.java.home}/include"/>
+                                <arg value="-I${resolved.jni.java.home}/include/${jni.platform.include}"/>
+                                <arg value="-I${basedir}/src/main/native"/>
+                                <arg value="-I${openhitls.include.dir}"/>
+                                <arg value="-I${openhitls.include.dir}/bsl"/>
+                                <arg value="-I${openhitls.include.dir}/crypto"/>
+                                <arg value="-I${openhitls.include.dir}/pki"/>
+                                <arg value="-I${openhitls.include.dir}/tls"/>
+                                <arg value="-I${openhitls.build.include.dir}"/>
+                                <arg value="${basedir}/src/main/native/tls_native_jni.c"/>
+                                <arg value="-o"/>
+                                <arg value="${project.build.directory}/native/tls_native_jni.o"/>
+                            </exec>
                             <!-- Link with dynamic OpenHiTLS libraries -->
                             <exec executable="gcc" failonerror="true">
                                 <arg value="-shared"/>
                                 <arg value="-o"/>
                                 <arg value="${project.build.directory}/native/libhitls_crypto_jni.so"/>
                                 <arg value="${project.build.directory}/native/crypto_native_jni.o"/>
+                                <arg value="${project.build.directory}/native/tls_native_jni.o"/>
                                 <arg value="-L${project.build.directory}/native"/>
+                                <arg value="-lhitls_tls"/>
+                                <arg value="-lhitls_pki"/>
                                 <arg value="-lhitls_crypto"/>
                                 <arg value="-lhitls_bsl"/>
                                 <arg value="-Wl,-z,noexecstack"/>
