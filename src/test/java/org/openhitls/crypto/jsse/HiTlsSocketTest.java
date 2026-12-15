@@ -37,6 +37,7 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.BlockingQueue;
@@ -55,6 +56,8 @@ import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 import org.junit.Test;
 import org.openhitls.crypto.BaseTest;
@@ -582,6 +585,51 @@ public class HiTlsSocketTest extends BaseTest {
             } catch (SocketException e) {
                 // expected
             }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void closingFromInsideTheTrustManagerClosesTheTransport() throws Exception {
+        final AtomicReference<SSLSocket> socketRef = new AtomicReference<>();
+        TrustManager closing = new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                SSLSocket socket = socketRef.get();
+                if (socket != null) {
+                    try {
+                        socket.close();
+                    } catch (IOException e) {
+                        // The engine refuses closeOutbound/closeInbound from within its own
+                        // callback; that must not keep the transport from being closed.
+                    }
+                }
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        };
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null, new TrustManager[] {closing});
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null)) {
+            Socket plain = new Socket(InetAddress.getLoopbackAddress(), server.port());
+            SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
+                .createSocket(plain, "localhost", server.port(), true);
+            socketRef.set(socket);
+            socket.setSoTimeout(TIMEOUT);
+            try {
+                socket.startHandshake();
+            } catch (IOException e) {
+                // expected: closing the socket from within the trust manager aborts the handshake
+            }
+            // The transport must be closed even though the engine rejected the close from within
+            // its own callback; otherwise the file descriptor leaks to the garbage collector.
+            assertTrue(plain.isClosed());
+            socket.close();
         }
     }
 

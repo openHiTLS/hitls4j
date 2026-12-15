@@ -1095,7 +1095,7 @@ static int32_t NewSessionCallback(HITLS_Ctx *ctx, HITLS_Session *session)
         (jlong)(uintptr_t)session);
     if ((*env)->ExceptionCheck(env)) {
         /* Losing a resumption opportunity must not fail the connection. */
-        (*env)->ExceptionClear(env);
+        StashException(conn);
         return 0;
     }
     return taken == JNI_TRUE ? 1 : 0;

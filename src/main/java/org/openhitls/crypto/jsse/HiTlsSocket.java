@@ -41,6 +41,7 @@ import javax.net.ssl.SSLEngineResult.Status;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLProtocolException;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 
@@ -52,6 +53,12 @@ final class HiTlsSocket extends SSLSocket {
     /** Room for the largest record a TLS 1.2 peer may send (RFC 5246: 2^14 + 2048 plus header). */
     private static final int NETWORK_BUFFER_SIZE = 5 + 16384 + 2048;
     private static final ByteBuffer EMPTY = ByteBuffer.allocate(0);
+    /**
+     * When true, reaching the end of the stream without the peer's close_notify raises a
+     * truncation error instead of a plain end of stream.
+     */
+    private static final boolean REQUIRE_CLOSE_NOTIFY =
+        Boolean.getBoolean("com.sun.net.ssl.requireCloseNotify");
 
     private final HiTlsEngine engine;
     /** The transport of a layered socket, null if this socket is its own transport. */
@@ -253,15 +260,22 @@ final class HiTlsSocket extends SSLSocket {
         while (true) {
             Buffers.clear(appIn);
             SSLEngineResult result;
+            boolean completed = false;
             try {
                 result = engine.unwrap(netIn, appIn);
+                Buffers.flip(appIn);
+                completed = true;
             } catch (SSLException e) {
-                Buffers.limit(appIn, 0);
                 // Give the peer the alert that explains the failure.
                 flushQuietly();
                 throw e;
+            } finally {
+                if (!completed) {
+                    // Any failure must not leave a stale buffer behind: the next read would
+                    // return whatever the previous decrypt left in appIn.
+                    Buffers.limit(appIn, 0);
+                }
             }
-            Buffers.flip(appIn);
             switch (result.getStatus()) {
                 case BUFFER_UNDERFLOW:
                     if (!fillNetworkBuffer()) {
@@ -411,7 +425,11 @@ final class HiTlsSocket extends SSLSocket {
                         throw e;
                     }
                     if (result == null) {
-                        // End of stream without close_notify is reported as a plain end of stream.
+                        // End of stream without close_notify. By default this is reported as a
+                        // plain end of stream; with the requireCloseNotify property it is an error.
+                        if (REQUIRE_CLOSE_NOTIFY) {
+                            throw new SSLProtocolException("Remote host terminated the connection");
+                        }
                         inputEnded = true;
                         try {
                             engine.closeInbound();
@@ -530,11 +548,17 @@ final class HiTlsSocket extends SSLSocket {
                 }
             }
         } finally {
-            engine.closeOutbound();
+            try {
+                engine.closeOutbound();
+            } catch (RuntimeException e) {
+                // The engine rejects close from within its own callbacks; the transport must
+                // still be closed below.
+            }
             try {
                 engine.closeInbound();
-            } catch (SSLException e) {
-                // closing without the peer's close_notify is fine here
+            } catch (SSLException | RuntimeException e) {
+                // Closing without the peer's close_notify, or from within a callback, is fine
+                // here as long as the transport is closed.
             }
             if (underlying == null) {
                 super.close();

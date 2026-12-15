@@ -678,7 +678,6 @@ final class HiTlsEngine extends SSLEngine {
             consumed = TlsNative.consumed(result);
         } while (status == TlsNative.STATUS_WANT_READ && consumed == 0 && pendingOutbound() == 0
             && hasBufferedInbound() && ++rounds < MAX_NATIVE_ROUNDS);
-        // A datagram is atomic: whatever the stack did not look at is dropped with it.
         int taken = consumed;
         Buffers.advance(src, taken);
 
@@ -863,6 +862,10 @@ final class HiTlsEngine extends SSLEngine {
                 // Nothing more can be sent on this connection.
             }
         }
+        // The close_notify has been received (and our answer queued above for the case the peer
+        // closed first). Once nothing is left to send, the native connection can be released here
+        // instead of waiting for the garbage collector to finalize it.
+        releaseIfDone();
     }
 
     // ---- wrap --------------------------------------------------------------------------------

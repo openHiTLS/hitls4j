@@ -727,6 +727,30 @@ public class HiTlsEngineTest extends BaseTest {
     }
 
     @Test
+    public void repeatedEndpointIdentificationResumption() throws Exception {
+        // The identification algorithm must survive resumption independently of the peer chain,
+        // which a resumed handshake already carries. Otherwise consecutive "HTTPS" connections
+        // alternate between resume and full handshake instead of resuming every time after the
+        // first.
+        for (String protocol : new String[] {TLS13, TLS12}) {
+            TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+            SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
+            SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+            for (int i = 0; i < 3; i++) {
+                EnginePair pair = EnginePair.tls(clientContext, serverContext);
+                pair.client.setEnabledProtocols(new String[] {protocol});
+                SSLParameters parameters = pair.client.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                pair.client.setSSLParameters(parameters);
+                pair.handshake();
+                pair.close(pair.client);
+            }
+            // Only the first connection runs the trust manager; the other two resume the session.
+            assertEquals(protocol + ": the trust manager must run only once", 1, trust.serverChecks.get());
+        }
+    }
+
+    @Test
     public void resumptionKeepsTheServerName() throws Exception {
         String[] defaults = null;
         String[] only12 = {TLS12};
@@ -995,6 +1019,37 @@ public class HiTlsEngineTest extends BaseTest {
         // nothing to read
         result = pair.server.unwrap(ByteBuffer.allocate(0), app);
         assertEquals(Status.BUFFER_UNDERFLOW, result.getStatus());
+    }
+
+    @Test
+    public void cbcWrapDoesNotReserveUnneededPadding() throws Exception {
+        String suite = "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256";
+        EnginePair pair = pair(TLS12);
+        pair.client.setEnabledCipherSuites(new String[] {suite});
+        pair.server.setEnabledCipherSuites(new String[] {suite});
+        pair.handshake();
+        assertEquals(suite, pair.client.getSession().getCipherSuite());
+
+        // A 100-byte record needs 5 (header) + 100 + 16 (explicit IV) + 32 (SHA-256 MAC) + at most
+        // 16 (padding plus its length byte) = 169 bytes. The old receiver-side bound of 256 padding
+        // bytes made wrap() demand 100 + 5 + 16 + 32 + 256 = 409 and fail here with BUFFER_OVERFLOW.
+        byte[] message = random(100, 1);
+        ByteBuffer net = ByteBuffer.allocate(200);
+        SSLEngineResult result = pair.client.wrap(ByteBuffer.wrap(message), net);
+        assertEquals(Status.OK, result.getStatus());
+        assertEquals(message.length, result.bytesConsumed());
+    }
+
+    @Test
+    public void packetBufferSizeFitsTheLargestRecord() throws Exception {
+        EnginePair pair = pair(null);
+        pair.handshake();
+        SSLSession session = pair.client.getSession();
+        // The engine accepts records whose body is up to 2^14 + 2048 bytes; an application that
+        // sizes its network buffer from getPacketBufferSize() must be able to hold one, or it
+        // would stall on BUFFER_UNDERFLOW with a buffer that cannot grow.
+        assertTrue("packet buffer " + session.getPacketBufferSize(),
+            session.getPacketBufferSize() >= 5 + 16384 + 2048);
     }
 
     @Test
