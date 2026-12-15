@@ -37,8 +37,8 @@ import javax.net.ssl.SSLSessionContext;
 final class HiTlsSession extends ExtendedSSLSession {
     /** Record payload limit of TLS and DTLS. */
     static final int APPLICATION_BUFFER_SIZE = 16384;
-    /** Largest TLS record: header and worst case expansion of a full fragment. */
-    static final int TLS_PACKET_BUFFER_SIZE = 16709;
+    /** Largest TLS record the engine accepts: header plus the maximum encrypted body (2^14 + 2048). */
+    static final int TLS_PACKET_BUFFER_SIZE = 5 + 16384 + 2048;
     /** Largest DTLS record: header and worst case expansion of a full fragment. */
     static final int DTLS_PACKET_BUFFER_SIZE = 16717;
 
@@ -133,6 +133,8 @@ final class HiTlsSession extends ExtendedSSLSession {
         }
         if (this.peerCertificates == null) {
             this.peerCertificates = original.peerCertificates;
+        }
+        if (this.identificationAlgorithm == null) {
             this.identificationAlgorithm = original.identificationAlgorithm;
         }
     }

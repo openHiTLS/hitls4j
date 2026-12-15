@@ -203,12 +203,18 @@ final class HiTlsSessionContext implements SSLSessionContext {
 
     /** Drops a session that was invalidated. */
     synchronized void remove(HiTlsSession session) {
-        sessionsById.values().remove(session);
-        Iterator<Resumable> it = resumableByPeer.values().iterator();
-        while (it.hasNext()) {
-            Resumable entry = it.next();
-            if (entry.session == session) {
-                it.remove();
+        // Found by key instead of a scan: a peer that completes handshakes and then breaks the
+        // connection would otherwise burn O(sessions) of CPU here under the context lock. Removed
+        // by key and identity: a resumed session takes over the id of the session it resumed, so
+        // the entry under an id is not necessarily this one.
+        sessionsById.remove(ByteBuffer.wrap(session.getId()), session);
+        // The peer key is derived again, as at putResumable time: the session carries the host and
+        // port the connection was created with, which is where the key came from.
+        String key = peerKey(session.getPeerHost(), session.getPeerPort());
+        if (key != null) {
+            Resumable entry = resumableByPeer.get(key);
+            if (entry != null && entry.session == session) {
+                resumableByPeer.remove(key);
                 TlsNative.sessionFree(entry.handle);
             }
         }
@@ -220,19 +226,45 @@ final class HiTlsSessionContext implements SSLSessionContext {
     }
 
     private void trim() {
-        if (cacheSize == 0) {
-            return;
-        }
+        long now = System.currentTimeMillis();
+
+        // Evict expired entries, and entries past the count limit when one is set (a size of 0
+        // means "no limit" in JSSE, but the timeout still applies). Both maps iterate
+        // oldest-first — by insertion for sessionsById, by last use for resumableByPeer — so the
+        // scan stops at the first fresh entry. Creation time is not strictly monotonic with that
+        // order (a resumed session keeps the creation time of the session it resumes), so an
+        // expired entry may linger behind a fresh one until the head advances past it; every
+        // entry is reached eventually, which keeps both maps bounded.
         Iterator<HiTlsSession> sessions = sessionsById.values().iterator();
-        while (sessionsById.size() > cacheSize && sessions.hasNext()) {
-            sessions.next();
-            sessions.remove();
+        while (sessions.hasNext()) {
+            HiTlsSession session = sessions.next();
+            if (expiredAt(now, session)) {
+                sessions.remove();
+            } else if (cacheSize != 0 && sessionsById.size() > cacheSize) {
+                // Over the count limit: evict the oldest remaining entry.
+                sessions.remove();
+            } else {
+                break;
+            }
         }
         Iterator<Resumable> resumables = resumableByPeer.values().iterator();
-        while (resumableByPeer.size() > cacheSize && resumables.hasNext()) {
-            TlsNative.sessionFree(resumables.next().handle);
-            resumables.remove();
+        while (resumables.hasNext()) {
+            Resumable entry = resumables.next();
+            if (expiredAt(now, entry.session)) {
+                resumables.remove();
+                TlsNative.sessionFree(entry.handle);
+            } else if (cacheSize != 0 && resumableByPeer.size() > cacheSize) {
+                resumables.remove();
+                TlsNative.sessionFree(entry.handle);
+            } else {
+                break;
+            }
         }
+    }
+
+    private boolean expiredAt(long now, HiTlsSession session) {
+        return timeoutSeconds != 0
+            && now - session.getCreationTime() > timeoutSeconds * 1000L;
     }
 
     // ---- SSLSessionContext -------------------------------------------------------------------
@@ -263,6 +295,7 @@ final class HiTlsSessionContext implements SSLSessionContext {
             throw new IllegalArgumentException("Session timeout must not be negative");
         }
         timeoutSeconds = seconds;
+        trim();
         if (config != 0) {
             try {
                 applyLimits(config);
