@@ -982,7 +982,7 @@ static int getMdId(int hashAlg) {
     }
 }
 
-static int getMlSlhDsaMdId(int hashAlg) {
+static int getMlDsaMdId(int hashAlg) {
     return hashAlg == JAVA_HASH_ALG_NONE ? CRYPT_MD_MAX : getMdId(hashAlg);
 }
 
@@ -3987,7 +3987,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaSi
         return NULL;
     }
 
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMlDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeySign(pkey, mdId, (uint8_t *)inputData, inputLen, signBuf, &signLen);
     (*env)->ReleaseByteArrayElements(env, data, inputData, JNI_ABORT);
     if (ret != CRYPT_SUCCESS) {
@@ -4027,7 +4027,7 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaVeri
         return JNI_FALSE;
     }
 
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMlDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeyVerify(pkey, mdId, (uint8_t *)inputData, inputLen, (uint8_t *)signData, signLen);
 
     (*env)->ReleaseByteArrayElements(env, signature, signData, JNI_ABORT);
@@ -4723,7 +4723,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaS
     }
 
     // sign data
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMdId(hashAlg);
     ret = CRYPT_EAL_PkeySign(pkey, mdId, (uint8_t *)inputData, inputLen, signBuf, &signLen);
     (*env)->ReleaseByteArrayElements(env, data, inputData, JNI_ABORT);
     if (ret != CRYPT_SUCCESS) {
@@ -4764,7 +4764,7 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaVer
         return JNI_FALSE;
     }
 
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMdId(hashAlg);
     ret = CRYPT_EAL_PkeyVerify(pkey, mdId, (uint8_t *)inputData, inputLen, (uint8_t *)signData, signLen);
 
     (*env)->ReleaseByteArrayElements(env, signature, signData, JNI_ABORT);

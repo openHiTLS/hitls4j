@@ -16,6 +16,8 @@
 package org.openhitls.crypto.jce.pqc;
 
 import org.openhitls.crypto.BaseTest;
+import org.openhitls.crypto.core.CryptoConstants;
+import org.openhitls.crypto.core.pqc.SLHDSAImpl;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.spec.SLHDSAParameterSpec;
 import org.openhitls.crypto.jce.spec.SLHDSAPrivateKeySpec;
@@ -229,6 +231,20 @@ public class SLHDSATest extends BaseTest {
         verifier.update(data);
         boolean result = verifier.verify(signature);
         assertTrue(result);
+    }
+
+    @Test
+    public void testDefaultPreHashUsesSha256() {
+        String parameterSet = "SLH-DSA-SHA2-128f";
+        byte[] data = "SLH-DSA".getBytes(StandardCharsets.UTF_8);
+        SLHDSASignatureParameterSpec params = new SLHDSASignatureParameterSpec(false, true, null);
+        try (SLHDSAImpl signer = new SLHDSAImpl(parameterSet);
+             SLHDSAImpl sha256 = new SLHDSAImpl(parameterSet, CryptoConstants.HASH_ALG_SHA256,
+                     signer.getPublicKey(), null)) {
+            byte[] signature = signer.signData(data, params);
+            assertTrue(sha256.verifySignature(data, signature, params));
+            assertTrue(signer.verifySignature(data, signature, params));
+        }
     }
 
     @Test

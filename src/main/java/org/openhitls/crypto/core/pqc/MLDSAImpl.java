@@ -113,15 +113,7 @@ public class MLDSAImpl extends NativeResource {
         if (privateKey == null) {
             throw new IllegalStateException("Private key not initialized");
         }
-        validateSignatureParameters(signParams);
-        try {
-            CryptoNative.mldsaSetDeterministic(nativeContext, signParams.isDeterministic());
-            CryptoNative.mldsaSetPreHash(nativeContext, signParams.isPreHash());
-            CryptoNative.mldsaSetExternalMuFlag(nativeContext, signParams.isExternalMuFlag());
-            CryptoNative.mldsaSetCxt(nativeContext, signParams.getContext());
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Failed to set MLDSA signatureParameters:" + e.getMessage(), e);
-        }
+        applySignatureParameters(signParams);
         return CryptoNative.mldsaSign(nativeContext, data, hashAlgorithm);
     }
 
@@ -132,7 +124,18 @@ public class MLDSAImpl extends NativeResource {
         if (publicKey == null) {
             throw new IllegalArgumentException("publicKey not initialized");
         }
-        validateSignatureParameters(signParams);
+        applySignatureParameters(signParams);
+        return CryptoNative.mldsaVerify(nativeContext, data, signature, hashAlgorithm);
+    }
+
+    private void applySignatureParameters(MLDSASignatureParameterSpec signParams) {
+        if (signParams == null) {
+            throw new IllegalArgumentException("Signature parameters cannot be null");
+        }
+        if (signParams.isPreHash() && !signParams.isExternalMuFlag()
+                && hashAlgorithm == CryptoConstants.HASH_ALG_NONE) {
+            throw new IllegalArgumentException("ML-DSA pre-hash mode requires a hash algorithm");
+        }
         try {
             CryptoNative.mldsaSetDeterministic(nativeContext, signParams.isDeterministic());
             CryptoNative.mldsaSetPreHash(nativeContext, signParams.isPreHash());
@@ -140,20 +143,6 @@ public class MLDSAImpl extends NativeResource {
             CryptoNative.mldsaSetCxt(nativeContext, signParams.getContext());
         } catch (Exception e) {
             throw new IllegalArgumentException("Failed to set MLDSA signatureParameters:" + e.getMessage(), e);
-        }
-        return CryptoNative.mldsaVerify(nativeContext, data, signature, hashAlgorithm);
-    }
-
-    private void validateSignatureParameters(MLDSASignatureParameterSpec signParams) {
-        if (signParams == null) {
-            throw new IllegalArgumentException("Signature parameters cannot be null");
-        }
-        if (signParams.isEncodeFlag()) {
-            throw new IllegalArgumentException("ML-DSA encodeFlag is not supported by current native provider");
-        }
-        if (signParams.isPreHash() && !signParams.isExternalMuFlag()
-                && hashAlgorithm == CryptoConstants.HASH_ALG_NONE) {
-            throw new IllegalArgumentException("ML-DSA pre-hash mode requires a hash algorithm");
         }
     }
 }

@@ -22,25 +22,18 @@ public class MLDSASignatureParameterSpec implements AlgorithmParameterSpec {
 
     private final boolean deterministic;  // CRYPT_CTRL_SET_DETERMINISTIC_FLAG
     private final boolean preHash;        // CRYPT_CTRL_SET_PREHASH_FLAG
-    private final boolean encodeFlag;     // CRYPT_CTRL_SET_MLDSA_ENCODE_FLAG
     private final boolean externalMuFlag; // CRYPT_CTRL_SET_MLDSA_MUMSG_FLAG
     private final byte[] context;         // Additional context
 
-    public MLDSASignatureParameterSpec(boolean deterministic, boolean preHash, boolean encodeFlag,
-                                       boolean externalMuFlag, byte[] context) {
+    public MLDSASignatureParameterSpec(boolean deterministic, boolean preHash, boolean externalMuFlag,
+                                       byte[] context) {
         this.deterministic = deterministic;
         this.preHash = preHash;
-        this.encodeFlag = encodeFlag;
         this.externalMuFlag = externalMuFlag;
         if (context != null && context.length > MAX_CONTEXT_LENGTH) {
             throw new IllegalArgumentException("ML-DSA context must be at most 255 bytes");
         }
         this.context = context == null ? null : context.clone();
-    }
-
-    public MLDSASignatureParameterSpec(boolean deterministic, boolean preHash, boolean externalMuFlag,
-                                       byte[] context) {
-        this(deterministic, preHash, false, externalMuFlag, context);
     }
 
     public boolean isDeterministic() {
@@ -49,10 +42,6 @@ public class MLDSASignatureParameterSpec implements AlgorithmParameterSpec {
 
     public boolean isPreHash() {
         return preHash;
-    }
-
-    public boolean isEncodeFlag() {
-        return encodeFlag;
     }
 
     public boolean isExternalMuFlag() {
