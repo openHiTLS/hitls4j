@@ -31,10 +31,12 @@ import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateRevokedException;
 import java.security.cert.PKIXReason;
 import java.security.cert.X509Certificate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -116,6 +118,14 @@ final class HiTlsEngine extends SSLEngine {
     private volatile int peerPort;
     private HiTlsSocket socket;
     private long conn;
+    /** Frees the connection if this engine is lost without being closed; null without one. */
+    private NativeCleanup.Registration connRef;
+    /**
+     * Records that were still queued when both directions closed: they are the peer's to
+     * receive, so they are kept in Java memory while the native connection is released
+     * early. TLS holds what is left as one stream, DTLS one datagram per element.
+     */
+    private final ArrayDeque<byte[]> closeTail = new ArrayDeque<>();
     private boolean modeSet;
     private boolean handshakeStarted;
     private boolean handshakeDone;
@@ -201,7 +211,8 @@ final class HiTlsEngine extends SSLEngine {
 
     @Override
     public String[] getSupportedCipherSuites() {
-        return HiTlsCipherSuite.supportedNames();
+        // A disabled suite drops out of the supported list, as in SunJSSE; a disabled protocol or named group does not.
+        return DisabledAlgorithms.withoutDisabled(HiTlsCipherSuite.supportedNames());
     }
 
     @Override
@@ -375,7 +386,7 @@ final class HiTlsEngine extends SSLEngine {
             if (!handshakeStarted) {
                 return HandshakeStatus.NOT_HANDSHAKING;
             }
-            if (pendingOutbound() > 0) {
+            if (pendingOutbound() > 0 || !closeTail.isEmpty()) {
                 return HandshakeStatus.NEED_WRAP;
             }
             if (!handshakeDone && !inboundClosed && !outboundClosed) {
@@ -390,7 +401,7 @@ final class HiTlsEngine extends SSLEngine {
         if (!handshakeStarted) {
             return HandshakeStatus.NOT_HANDSHAKING;
         }
-        if (pendingOutbound() > 0) {
+        if (pendingOutbound() > 0 || !closeTail.isEmpty()) {
             return HandshakeStatus.NEED_WRAP;
         }
         if (!handshakeDone) {
@@ -413,7 +424,7 @@ final class HiTlsEngine extends SSLEngine {
     @Override
     public boolean isOutboundDone() {
         synchronized (lock) {
-            return outboundClosed && pendingOutbound() == 0;
+            return outboundClosed && pendingOutbound() == 0 && closeTail.isEmpty();
         }
     }
 
@@ -468,21 +479,23 @@ final class HiTlsEngine extends SSLEngine {
         boolean client = params.clientMode;
         HiTlsSessionContext sessions = client ? context.clientSessionContext : context.serverSessionContext;
         conn = TlsNative.connNew(sessions.nativeConfig(), client, dtls);
+        connRef = NativeCleanup.register(this, conn, TlsNative::connFree);
         handshakeSession = new HiTlsSession(sessions, getPeerHost(), getPeerPort(), dtls);
 
         String protocol13 = dtls ? HiTlsProtocol.DTLS13 : HiTlsProtocol.TLS13;
         String protocol12 = dtls ? HiTlsProtocol.DTLS12 : HiTlsProtocol.TLS12;
-        byte[] groups = HiTlsNamedGroup.encode(params.namedGroups, dtls);
+        String[] activeGroups = params.namedGroups;
+        byte[] groups = HiTlsNamedGroup.encode(activeGroups, dtls);
         if (groups == null) {
             throw new SSLHandshakeException("No supported named group is enabled (SSLParameters.setNamedGroups,"
-                + " system property " + HiTlsNamedGroup.PROPERTY + ")");
+                + " system property " + HiTlsNamedGroup.PROPERTY + ", jdk.tls.disabledAlgorithms)");
         }
         // (D)TLS 1.3 cannot do without a key exchange group, and neither can the ECDHE cipher
         // suites of (D)TLS 1.2. openHiTLS does not build a ClientHello that offers either without one.
         boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13)
-            && HiTlsNamedGroup.anyFor13(params.namedGroups, dtls);
+            && HiTlsNamedGroup.anyFor13(activeGroups, dtls);
         boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12);
-        boolean curves12 = HiTlsNamedGroup.anyFor12(params.namedGroups, dtls);
+        boolean curves12 = HiTlsNamedGroup.anyFor12(activeGroups, dtls);
         boolean suites13 = false;
         boolean suites12 = false;
         int[] ids = new int[params.enabledCipherSuites.length];
@@ -678,7 +691,6 @@ final class HiTlsEngine extends SSLEngine {
             consumed = TlsNative.consumed(result);
         } while (status == TlsNative.STATUS_WANT_READ && consumed == 0 && pendingOutbound() == 0
             && hasBufferedInbound() && ++rounds < MAX_NATIVE_ROUNDS);
-        // A datagram is atomic: whatever the stack did not look at is dropped with it.
         int taken = consumed;
         Buffers.advance(src, taken);
 
@@ -863,6 +875,10 @@ final class HiTlsEngine extends SSLEngine {
                 // Nothing more can be sent on this connection.
             }
         }
+        // The close_notify has been received (and our answer queued above for the case the peer
+        // closed first). Once nothing is left to send, the native connection can be released
+        // here instead of being left to the cleaner.
+        releaseIfDone();
     }
 
     // ---- wrap --------------------------------------------------------------------------------
@@ -902,7 +918,7 @@ final class HiTlsEngine extends SSLEngine {
     private SSLEngineResult wrapLocked(ByteBuffer[] srcs, int offset, int length, ByteBuffer dst)
             throws SSLException {
         // Whatever the stack has queued goes out before anything else.
-        if (pendingOutbound() > 0) {
+        if (pendingOutbound() > 0 || !closeTail.isEmpty()) {
             return flushOutbound(dst, 0);
         }
         if (outboundClosed) {
@@ -977,6 +993,10 @@ final class HiTlsEngine extends SSLEngine {
 
     /** Moves queued records to {@code dst}: as much as fits for TLS, one datagram for DTLS. */
     private SSLEngineResult flushOutbound(ByteBuffer dst, int consumed) {
+        if (!closeTail.isEmpty()) {
+            // The native connection is already gone; what it had queued is in Java now.
+            return flushCloseTail(dst, consumed);
+        }
         int produced;
         if (dst.isDirect()) {
             produced = TlsNative.connDrainOutbound(conn, dst, null, dst.position(), dst.remaining());
@@ -996,6 +1016,29 @@ final class HiTlsEngine extends SSLEngine {
             releaseIfDone();
         }
         return new SSLEngineResult(done ? Status.CLOSED : Status.OK, handshakeStatus, consumed, produced);
+    }
+
+    /**
+     * Moves the records kept in Java to {@code dst}. The rules are those of
+     * {@link #flushOutbound}: as much of the stream as fits for TLS, a whole datagram for
+     * DTLS.
+     */
+    private SSLEngineResult flushCloseTail(ByteBuffer dst, int consumed) {
+        byte[] head = closeTail.peekFirst();
+        if (dst.remaining() == 0 || (dtls && dst.remaining() < head.length)) {
+            // TLS: no room at all. DTLS: the datagram does not fit.
+            return new SSLEngineResult(consumed == 0 ? Status.BUFFER_OVERFLOW : Status.OK,
+                HandshakeStatus.NEED_WRAP, consumed, 0);
+        }
+        int produced = Math.min(head.length, dst.remaining());
+        dst.put(head, 0, produced);
+        closeTail.pollFirst();
+        if (produced < head.length) {
+            closeTail.addFirst(Arrays.copyOfRange(head, produced, head.length));
+        }
+        boolean done = closeTail.isEmpty();
+        return new SSLEngineResult(done ? Status.CLOSED : Status.OK,
+            done ? statusAfterOperation() : HandshakeStatus.NEED_WRAP, consumed, produced);
     }
 
     // ---- close -------------------------------------------------------------------------------
@@ -1076,25 +1119,35 @@ final class HiTlsEngine extends SSLEngine {
     }
 
     private void releaseIfDone() {
-        if (conn != 0 && !inNativeCall && inboundClosed && outboundClosed && pendingOutbound() == 0) {
-            TlsNative.connFree(conn);
-            conn = 0;
+        if (conn == 0 || inNativeCall || !inboundClosed || !outboundClosed) {
+            return;
         }
+        // Whatever is still queued is the peer's to receive: our close_notify, or the fatal
+        // alert of a connection that failed. It is moved to Java memory here, so that the
+        // native connection is released now — not when the engine is collected — and wrap()
+        // serves the rest from there. DTLS keeps datagrams apart: wrap() emits one at a time.
+        while (pendingOutbound() > 0) {
+            int length = pendingOutbound();
+            byte[] record = new byte[length];
+            int taken = TlsNative.connDrainOutbound(conn, null, record, 0, length);
+            if (taken <= 0) {
+                // The queue cannot be drained after all; the connection stays until it can be.
+                return;
+            }
+            closeTail.add(taken == length ? record : Arrays.copyOf(record, taken));
+        }
+        freeConnection();
     }
 
-    @Override
-    @SuppressWarnings("deprecation")
-    protected void finalize() throws Throwable {
-        try {
-            synchronized (lock) {
-                if (conn != 0) {
-                    TlsNative.connFree(conn);
-                    conn = 0;
-                }
-            }
-        } finally {
-            super.finalize();
+    /** Releases the native connection and takes it off the cleaner. */
+    private void freeConnection() {
+        NativeCleanup.Registration registration = connRef;
+        connRef = null;
+        if (registration != null) {
+            registration.cancel();
         }
+        TlsNative.connFree(conn);
+        conn = 0;
     }
 
     // ---- native calls ------------------------------------------------------------------------
@@ -1253,6 +1306,10 @@ final class HiTlsEngine extends SSLEngine {
         } else {
             trustManager.checkClientTrusted(chain, authType);
         }
+        // A plain trust manager only verifies the chain; SunJSSE also applies the algorithm
+        // constraints here, so the disabled algorithms and the configured AlgorithmConstraints
+        // still hold for a chain a plain X509TrustManager would accept.
+        DisabledAlgorithms.checkChain(chain, params.algorithmConstraints);
         if (identification != null && !identification.isEmpty()) {
             String sniHostName = client ? hostNameOf(clientServerNames) : null;
             if (sniHostName != null) {

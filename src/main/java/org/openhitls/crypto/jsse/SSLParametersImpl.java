@@ -58,10 +58,10 @@ final class SSLParametersImpl implements Cloneable {
 
     SSLParametersImpl(boolean dtls, String[] enabledProtocols, String[] enabledCipherSuites) {
         this.dtls = dtls;
-        this.enabledProtocols = enabledProtocols.clone();
-        this.enabledCipherSuites = enabledCipherSuites.clone();
+        this.enabledProtocols = DisabledAlgorithms.withoutDisabled(enabledProtocols);
+        this.enabledCipherSuites = DisabledAlgorithms.withoutDisabled(enabledCipherSuites);
         this.maximumPacketSize = dtls ? DEFAULT_MAXIMUM_PACKET_SIZE : 0;
-        this.namedGroups = HiTlsNamedGroup.defaultNames(dtls);
+        this.namedGroups = DisabledAlgorithms.withoutDisabled(HiTlsNamedGroup.defaultNames(dtls));
     }
 
     @Override
@@ -79,11 +79,14 @@ final class SSLParametersImpl implements Cloneable {
     }
 
     void setEnabledProtocols(String[] protocols) {
-        enabledProtocols = HiTlsProtocol.validate(protocols, dtls);
+        // What is checked first is the stack's own list, so an unknown name is reported; a name
+        // the security property rules out is then dropped, as one the stack does not support
+        // would be.
+        enabledProtocols = DisabledAlgorithms.withoutDisabled(HiTlsProtocol.validate(protocols, dtls));
     }
 
     void setEnabledCipherSuites(String[] suites) {
-        enabledCipherSuites = HiTlsCipherSuite.validate(suites);
+        enabledCipherSuites = DisabledAlgorithms.withoutDisabled(HiTlsCipherSuite.validate(suites));
     }
 
     void setNeedClientAuth(boolean need) {
@@ -176,7 +179,7 @@ final class SSLParametersImpl implements Cloneable {
 
     /** Enables the groups of {@code groups} that are supported, in the given order. */
     void setNamedGroups(String[] groups) {
-        namedGroups = HiTlsNamedGroup.select(groups, dtls);
+        namedGroups = HiTlsNamedGroup.select(DisabledAlgorithms.withoutDisabled(groups), dtls);
     }
 
     void setApplicationProtocols(String[] protocols) {

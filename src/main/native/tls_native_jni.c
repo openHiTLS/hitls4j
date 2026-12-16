@@ -1094,8 +1094,10 @@ static int32_t NewSessionCallback(HITLS_Ctx *ctx, HITLS_Session *session)
     jboolean taken = (*env)->CallBooleanMethod(env, conn->callbacks, g_newSessionMethod,
         (jlong)(uintptr_t)session);
     if ((*env)->ExceptionCheck(env)) {
-        /* Losing a resumption opportunity must not fail the connection. */
-        (*env)->ExceptionClear(env);
+        /* newSession() in Java already handles RuntimeException; what reaches this point is an
+         * Error such as OutOfMemoryError. It is stashed here and rethrown once the native call
+         * returns, so it must not be swallowed silently. */
+        StashException(conn);
         return 0;
     }
     return taken == JNI_TRUE ? 1 : 0;
@@ -1240,6 +1242,10 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEn
         ret = HITLS_CFG_SetCertCb(config, CertCallback, NULL);
     }
     if (ret == HITLS_SUCCESS && server) {
+        /* A server caches sessions by id so that SSLSession.invalidate() can revoke resumption.
+         * (D)TLS 1.2 tickets would bypass that: they are stateless and not revocable. TLS 1.3
+         * tickets are still issued, since openHiTLS gates those on the ticket count, not here. */
+        (void)HITLS_CFG_SetSessionTicketSupport(config, false);
         ret = HITLS_CFG_SetClientHelloCb(config, ClientHelloCallback, NULL);
         if (ret == HITLS_SUCCESS) {
             ret = HITLS_CFG_SetAlpnProtosSelectCb(config, AlpnSelectCallback, NULL);
@@ -1294,6 +1300,31 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSession
     }
     CheckRet(env, "HITLS_CFG_SetSessionTimeout",
         HITLS_CFG_SetSessionTimeout((HITLS_Config *)(uintptr_t)config, (uint64_t)seconds));
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configRemoveSession(JNIEnv *env, jclass cls,
+    jlong config, jbyteArray sessionId)
+{
+    (void)cls;
+    if (config == 0 || sessionId == NULL) {
+        return;
+    }
+    jsize length = (*env)->GetArrayLength(env, sessionId);
+    if (length <= 0 || length > (jsize)HITLS_SESSION_ID_MAX_SIZE) {
+        return;
+    }
+    jbyte *id = (*env)->GetByteArrayElements(env, sessionId, NULL);
+    if (id == NULL) {
+        return;
+    }
+    HITLS_Session *session = HITLS_SESS_New();
+    if (session != NULL) {
+        if (HITLS_SESS_SetSessionId(session, (uint8_t *)id, (uint32_t)length) == HITLS_SUCCESS) {
+            (void)HITLS_CFG_RemoveSession((HITLS_Config *)(uintptr_t)config, session);
+        }
+        HITLS_SESS_Free(session);
+    }
+    (*env)->ReleaseByteArrayElements(env, sessionId, id, JNI_ABORT);
 }
 
 /* ---- connection setup ------------------------------------------------------------------- */

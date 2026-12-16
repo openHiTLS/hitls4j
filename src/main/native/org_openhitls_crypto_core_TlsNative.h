@@ -126,6 +126,14 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSession
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    configRemoveSession
+ * Signature: (J[B)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configRemoveSession
+  (JNIEnv *, jclass, jlong, jbyteArray);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    connNew
  * Signature: (JZZ)J
  */

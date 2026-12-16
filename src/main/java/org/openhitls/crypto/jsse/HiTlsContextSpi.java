@@ -27,6 +27,7 @@ import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -123,20 +124,27 @@ public abstract class HiTlsContextSpi extends SSLContextSpi {
             String provider = System.getProperty("javax.net.ssl.keyStoreProvider", "");
             String password = System.getProperty("javax.net.ssl.keyStorePassword", "");
             char[] passphrase = password.isEmpty() ? null : password.toCharArray();
-            if (path.isEmpty()) {
-                return null;
-            }
-            KeyStore keyStore = provider.isEmpty() ? KeyStore.getInstance(type) : KeyStore.getInstance(type, provider);
-            if ("NONE".equals(path)) {
-                keyStore.load(null, passphrase);
-            } else {
-                try (InputStream in = new FileInputStream(path)) {
-                    keyStore.load(in, passphrase);
+            try {
+                if (path.isEmpty()) {
+                    return null;
+                }
+                KeyStore keyStore = provider.isEmpty() ? KeyStore.getInstance(type)
+                        : KeyStore.getInstance(type, provider);
+                if ("NONE".equals(path)) {
+                    keyStore.load(null, passphrase);
+                } else {
+                    try (InputStream in = new FileInputStream(path)) {
+                        keyStore.load(in, passphrase);
+                    }
+                }
+                KeyManagerFactory factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+                factory.init(keyStore, passphrase);
+                return factory.getKeyManagers();
+            } finally {
+                if (passphrase != null) {
+                    Arrays.fill(passphrase, '\0');
                 }
             }
-            KeyManagerFactory factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            factory.init(keyStore, passphrase);
-            return factory.getKeyManagers();
         }
     }
 

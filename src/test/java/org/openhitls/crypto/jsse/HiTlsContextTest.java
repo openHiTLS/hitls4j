@@ -567,6 +567,97 @@ public class HiTlsContextTest extends BaseTest {
         }
     }
 
+    @Test
+    public void zeroCacheSizeStillExpiresSessions() throws Exception {
+        // A cache size of 0 means "no count limit", not "never expire": the timeout must still
+        // evict entries, otherwise the Java-side session table grows without bound on a server
+        // configured with sessionCacheSize="0". The public getIds()/getSession() hide expired
+        // entries, so the raw table size is read through reflection.
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
+        SSLContext serverContext = serverContext();
+        SSLSessionContext sessions = clientContext.getClientSessionContext();
+        sessions.setSessionCacheSize(0);
+        sessions.setSessionTimeout(1);
+        assertEquals(0, sessions.getSessionCacheSize());
+
+        EnginePair first = pair(clientContext, serverContext, 4433);
+        first.handshake();
+        first.close(first.client);
+        assertEquals(1, sessionTableSize(sessions));
+
+        Thread.sleep(2500);
+        // The next handshake is a full one (the session expired); the trim() that register runs
+        // must also evict the expired entry, not only refuse to resume it.
+        EnginePair second = pair(clientContext, serverContext, 4433);
+        second.handshake();
+        second.close(second.client);
+        assertEquals("full handshake after the timeout", 2, trust.serverChecks.get());
+        assertEquals("the expired session must be evicted even with an unlimited cache size",
+            1, sessionTableSize(sessions));
+    }
+
+    /** Number of entries in the raw {@code sessionsById} table, expired sessions included. */
+    private static int sessionTableSize(SSLSessionContext context) throws Exception {
+        java.lang.reflect.Field field = HiTlsSessionContext.class.getDeclaredField("sessionsById");
+        field.setAccessible(true);
+        return ((Map<?, ?>) field.get(context)).size();
+    }
+
+    @Test
+    public void invalidatingAnOldSessionKeepsTheResumedOne() throws Exception {
+        // A resumed session takes over the id of the session it resumes. Invalidating the session
+        // object the application still holds from the first connection must not drop the entry of
+        // the resumed session that now lives under that id.
+        SSLContext clientContext = clientContext();
+        SSLContext serverContext = serverContext();
+
+        EnginePair first = pair(clientContext, serverContext, 4433);
+        first.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.handshake();
+        SSLSession firstSession = first.client.getSession();
+        first.close(first.client);
+
+        EnginePair second = pair(clientContext, serverContext, 4433);
+        second.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        second.handshake();
+        SSLSession secondSession = second.client.getSession();
+        assertArrayEquals(firstSession.getId(), secondSession.getId());
+
+        firstSession.invalidate();
+        SSLSessionContext sessions = clientContext.getClientSessionContext();
+        assertSame("the resumed session is still registed under the shared id", secondSession,
+            sessions.getSession(secondSession.getId()));
+    }
+
+    @Test
+    public void invalidatingAServerSessionPreventsResumption() throws Exception {
+        // A server session also lives in the cache inside openHiTLS. invalidate() must drop it
+        // there too, otherwise the peer can resume it and skip the trust manager. TLS 1.2 resumes
+        // by session id, which is exactly the id the native cache is keyed by.
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
+        SSLContext serverContext = serverContext();
+
+        EnginePair first = pair(clientContext, serverContext, 4433);
+        first.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.server.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.handshake();
+        assertEquals(1, trust.serverChecks.get());
+        SSLSession serverSession = first.server.getSession();
+        assertTrue(serverSession.getId().length > 0);
+        first.close(first.client);
+
+        serverSession.invalidate();
+
+        EnginePair second = pair(clientContext, serverContext, 4433);
+        second.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        second.server.setEnabledProtocols(new String[] {"TLSv1.2"});
+        second.handshake();
+        second.close(second.client);
+        assertEquals("the invalidated server session must not resume", 2, trust.serverChecks.get());
+    }
+
     // ---- the "Default" context ---------------------------------------------------------------
 
     private static Map<String, String> setProperties(Map<String, String> values) {

@@ -611,6 +611,9 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
 - Nothing acknowledges the last flight of a DTLS 1.2 handshake. A peer that did not get it sends
   its Finished again, and `unwrap` then reports `NEED_WRAP` although the handshake of this side is
   over: call `wrap`, as for any other handshake status, and send the datagrams it produces.
+- A DTLS server binds its HelloVerifyRequest cookie to the peer address it was given. Create the
+  server engine with `createSSLEngine(peerHost, peerPort)` so the cookie carries that address; an
+  engine created without a peer address produces a cookie without address information.
 
 ### Key Exchange Groups (JSSE)
 
@@ -669,8 +672,29 @@ General:
 - TLCP, PSK and CCM_8 cipher suites are not exposed.
 - Renegotiation is not supported.
 - A close_notify from the peer is answered immediately, so a connection cannot be half-closed.
-- `AlgorithmConstraints` are kept in the parameters but are not applied by the stack, and the
-  signature algorithm lists reported by a session are static.
+- An end of stream without the peer's close_notify is a plain end of stream by default. With the
+  system property `com.sun.net.ssl.requireCloseNotify` it is reported as an `SSLProtocolException`
+  instead. The property is read once, when the class is loaded, and affects only `SSLSocket`;
+  an `SSLEngine` user decides for itself through `closeInbound()`.
+- The names of `jdk.tls.disabledAlgorithms` filter the protocols, cipher suites and key exchange
+  groups a connection can enable, exact names and `*` patterns alike, so a disabled name cannot be
+  negotiated; a disabled cipher suite also leaves the supported list, while a disabled protocol or
+  named group stays listed there, as in SunJSSE. For a plain
+  `X509TrustManager`, which receives no handshake context, the property is also applied to the
+  certificate chain, as SunJSSE does when it wraps such a manager: a signature algorithm is ruled
+  out by its whole name or its hash or key pieces (so `MD5` hits `MD5withRSA`), and a `keySize < N`
+  entry rules out a certificate key below that size. An `AlgorithmConstraints` set through
+  `SSLParameters` is applied to the same chain. Neither is consulted when the protocols, cipher
+  suites or groups are chosen, and `jdk.certpath.disabledAlgorithms` is the certificate path
+  validator's domain and is not read. The signature algorithm lists reported by a session remain
+  static.
+- Host name verification parses addresses as literal byte sequences, with no name lookup: an
+  iPAddress entry whose string form is not a literal — the name-constraints subnet form
+  `a.b.c.d/m`, which a hostile certificate may carry — is rejected rather than resolved. An
+  IPv4-mapped IPv6 literal matches the IPv4 entry of a certificate, and a wildcard covers only the
+  whole left-most label and never a multi-label public suffix such as `co.uk`. The suffixes are a
+  best-effort subset of the Public Suffix List, and the restriction is applied to every
+  certificate rather than only to those that chain to a public CA, as SunJSSE does.
 - The signature schemes are the defaults of openHiTLS. `SSLParameters.setSignatureSchemes` and
   the `jdk.tls.client.SignatureSchemes` and `jdk.tls.server.SignatureSchemes` system properties
   are not evaluated.
@@ -711,8 +735,10 @@ Session resumption:
 - After a resumption by ticket a server session contains only the leaf certificate of the client.
 - A session carried by a ticket has no identifier on the wire; `SSLSession.getId()` then returns
   an identifier generated locally.
-- `SSLSession.invalidate()` on the server side does not remove the session from the cache inside
-  openHiTLS and does not revoke tickets that were already issued.
+- The server does not issue (D)TLS 1.2 session tickets, so its sessions are keyed by their id and
+  `SSLSession.invalidate()` on the server side removes that session from the cache inside openHiTLS;
+  a peer can no longer resume it. TLS 1.3 resumption uses tickets instead, which cannot be revoked
+  by id: an issued ticket is encrypted and resolved by openHiTLS on its own.
 
 Server side:
 

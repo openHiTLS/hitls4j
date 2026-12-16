@@ -16,14 +16,15 @@
 package org.openhitls.crypto.jsse;
 
 import java.net.IDN;
-import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import javax.naming.InvalidNameException;
 import javax.naming.ldap.LdapName;
@@ -38,35 +39,184 @@ final class HostnameChecker {
     private static final int SAN_DNS_NAME = 2;
     private static final int SAN_IP_ADDRESS = 7;
 
+    /**
+     * Multi-label public suffixes that a wildcard must not cover: a name like {@code *.co.uk} is
+     * not a whole label owned by its holder and must not match. A best-effort subset of the
+     * Public Suffix List; the single-label suffixes (as in {@code *.com}) are already excluded by
+     * {@link #matches} directly.
+     */
+    private static final Set<String> PUBLIC_SUFFIXES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        // country-code second-level suffixes
+        "co.uk", "org.uk", "me.uk", "net.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "sch.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+        "com.br", "net.br", "org.br", "gov.br", "edu.br",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "ad.jp", "go.jp", "gr.jp", "ed.jp", "lg.jp",
+        "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "school.nz",
+        "co.in", "net.in", "org.in", "gov.in", "ac.in", "edu.in", "firm.in", "gen.in",
+        "co.za", "net.za", "org.za", "gov.za", "ac.za", "edu.za",
+        "co.kr", "ne.kr", "or.kr", "re.kr", "go.kr", "ac.kr", "pe.kr",
+        "com.mx", "net.mx", "org.mx", "gob.mx", "edu.mx",
+        "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar",
+        "com.co", "net.co", "org.co", "gov.co", "edu.co",
+        "com.sg", "net.sg", "org.sg", "gov.sg", "edu.sg", "per.sg",
+        "com.hk", "net.hk", "org.hk", "gov.hk", "edu.hk", "idv.hk",
+        "com.tr", "net.tr", "org.tr", "gov.tr", "edu.tr",
+        "com.tw", "net.tw", "org.tw", "gov.tw", "edu.tw", "idv.tw",
+        "com.pl", "net.pl", "org.pl", "gov.pl", "edu.pl",
+        "com.pe", "net.pe", "org.pe", "gob.pe", "edu.pe",
+        "com.ua", "net.ua", "org.ua", "gov.ua", "edu.ua",
+        "com.ru", "net.ru", "org.ru", "edu.ru",
+        "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il")));
+
     private HostnameChecker() {
     }
 
     /** Returns whether {@code host} is an IPv4 or IPv6 address literal. No name lookup is done. */
     static boolean isIpLiteral(String host) {
-        if (host == null || host.isEmpty()) {
-            return false;
+        return host != null && !host.isEmpty() && parseAddress(host) != null;
+    }
+
+    /**
+     * Parses an address literal into its bytes. The argument may be any string; a string that is
+     * not a well-formed literal has no bytes instead of being looked up as a name, which is the
+     * whole point: a certificate can carry an iPAddress entry whose string form is not an address
+     * literal, and it must be rejected rather than handed to a resolver. An optional RFC 6874 zone
+     * id (as in {@code fe80::1%eth0}) is dropped, as it is not part of the bytes.
+     */
+    private static byte[] parseAddress(String literal) {
+        String address = literal;
+        int zone = address.indexOf('%');
+        if (zone >= 0) {
+            address = address.substring(0, zone);
         }
-        if (host.indexOf(':') >= 0) {
-            return true;
-        }
-        String[] parts = host.split("\\.", -1);
+        return address.indexOf(':') >= 0 ? parseIpv6(address) : parseIpv4(address);
+    }
+
+    private static byte[] parseIpv4(String literal) {
+        String[] parts = literal.split("\\.", -1);
         if (parts.length != 4) {
-            return false;
+            return null;
         }
-        for (String part : parts) {
+        byte[] address = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            String part = parts[i];
             if (part.isEmpty() || part.length() > 3) {
-                return false;
+                return null;
             }
-            for (int i = 0; i < part.length(); i++) {
-                if (part.charAt(i) < '0' || part.charAt(i) > '9') {
-                    return false;
+            for (int j = 0; j < part.length(); j++) {
+                if (part.charAt(j) < '0' || part.charAt(j) > '9') {
+                    return null;
                 }
             }
             if (Integer.parseInt(part) > 255) {
-                return false;
+                return null;
+            }
+            address[i] = (byte) Integer.parseInt(part);
+        }
+        return address;
+    }
+
+    /**
+     * Parses an IPv6 literal, RFC 4291 syntax, into its 16 bytes; returns null if the string is
+     * not one. One run of groups may be compressed with "::", and the last group may be an IPv4
+     * dotted quad, which counts as two groups.
+     */
+    private static byte[] parseIpv6(String literal) {
+        int compression = literal.indexOf("::");
+        if (compression >= 0 && literal.indexOf("::", compression + 1) >= 0) {
+            return null; // the address may be compressed in one place only
+        }
+        if (compression < 0) {
+            int[] groups = parseIpv6Groups(literal, 0, literal.length());
+            if (groups == null || groups.length != 8) {
+                return null;
+            }
+            byte[] address = new byte[16];
+            fillIpv6Groups(address, 0, groups);
+            return ipv4OrMapped(address);
+        }
+        int[] head = parseIpv6Groups(literal, 0, compression);
+        int[] tail = parseIpv6Groups(literal, compression + 2, literal.length());
+        if (head == null || tail == null || head.length + tail.length > 7) {
+            // The compression stands for at least one zero group.
+            return null;
+        }
+        byte[] address = new byte[16];
+        fillIpv6Groups(address, 0, head);
+        fillIpv6Groups(address, 8 - tail.length, tail);
+        return ipv4OrMapped(address);
+    }
+
+    /**
+     * Returns the address, with an IPv4-mapped IPv6 address reduced to the four IPv4 bytes it
+     * carries: it is that address, and a certificate names it in its IPv4 form. Both sides of a
+     * comparison go through this method, so the reduction is symmetric.
+     */
+    private static byte[] ipv4OrMapped(byte[] address) {
+        for (int i = 0; i < 10; i++) {
+            if (address[i] != 0) {
+                return address;
             }
         }
-        return true;
+        if ((address[10] & 0xFF) == 0xFF && (address[11] & 0xFF) == 0xFF) {
+            return Arrays.copyOfRange(address, 12, 16);
+        }
+        return address;
+    }
+
+    /** Parses the groups between the bounds of the literal; null if they are not well formed. */
+    private static int[] parseIpv6Groups(String literal, int from, int to) {
+        if (from == to) {
+            return new int[0];
+        }
+        int count = 1;
+        for (int i = from; i < to; i++) {
+            if (literal.charAt(i) == ':') {
+                count++;
+            }
+        }
+        int[] groups = new int[count];
+        for (int i = 0; i < count; i++) {
+            int colon = i < count - 1 ? literal.indexOf(':', from) : to;
+            String group = literal.substring(from, colon);
+            if (group.isEmpty()) {
+                return null; // a ':' more at the start or end of this part
+            }
+            if (group.indexOf('.') >= 0) {
+                // An IPv4 tail stands in for the last two groups, and it must be the last one.
+                if (i != count - 1) {
+                    return null;
+                }
+                byte[] v4 = parseIpv4(group);
+                if (v4 == null) {
+                    return null;
+                }
+                int[] withTail = new int[count + 1];
+                System.arraycopy(groups, 0, withTail, 0, count - 1);
+                withTail[count - 1] = ((v4[0] & 0xff) << 8) | (v4[1] & 0xff);
+                withTail[count] = ((v4[2] & 0xff) << 8) | (v4[3] & 0xff);
+                return withTail;
+            }
+            if (group.length() > 4) {
+                return null;
+            }
+            for (int j = 0; j < group.length(); j++) {
+                if (Character.digit(group.charAt(j), 16) < 0) {
+                    return null;
+                }
+            }
+            groups[i] = Integer.parseInt(group, 16);
+            from = colon + 1;
+        }
+        return groups;
+    }
+
+    private static void fillIpv6Groups(byte[] address, int offset, int[] groups) {
+        for (int i = 0; i < groups.length; i++) {
+            address[2 * (offset + i)] = (byte) (groups[i] >> 8);
+            address[2 * (offset + i) + 1] = (byte) groups[i];
+        }
     }
 
     /**
@@ -106,16 +256,6 @@ final class HostnameChecker {
             }
         }
         throw new CertificateException("No subject alternative name matching IP address " + host + " found");
-    }
-
-    /** Parses an address literal. The argument is known to be a literal, so nothing is resolved. */
-    private static byte[] parseAddress(String literal) {
-        try {
-            int zone = literal.indexOf('%');
-            return InetAddress.getByName(zone < 0 ? literal : literal.substring(0, zone)).getAddress();
-        } catch (UnknownHostException | SecurityException e) {
-            return null;
-        }
     }
 
     private static void checkDnsName(String host, X509Certificate cert) throws CertificateException {
@@ -196,6 +336,10 @@ final class HostnameChecker {
         }
         String suffix = pattern.substring(1);
         if (suffix.indexOf('.', 1) < 0 || !host.endsWith(suffix)) {
+            return false;
+        }
+        // A wildcard must not cover a public suffix: "*.co.uk" matches nothing.
+        if (PUBLIC_SUFFIXES.contains(suffix.substring(1))) {
             return false;
         }
         String label = host.substring(0, host.length() - suffix.length());

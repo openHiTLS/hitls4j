@@ -31,7 +31,15 @@ final class HiTlsCipherSuite {
     /** Name reported by a session before a cipher suite has been negotiated. */
     static final String NULL_SUITE = "SSL_NULL_WITH_NULL_NULL";
 
-    private static final int MAX_CBC_PADDING = 256;
+    /**
+     * Largest CBC padding the stack emits. openHiTLS pads only to the cipher block boundary
+     * (rec_crypto_cbc.c, RecConnGetCbcPaddingLen), so for the 16-byte AES block here the padding
+     * is at most 15 bytes plus the 1-byte padding_length field. This feeds {@link #maxOverhead},
+     * the sending-side capacity check of the engine; counting the receiver-side 255-byte limit of
+     * RFC 5246 here makes wrap() demand room no record the stack ever emits needs, which a
+     * DTLS application can see as a false BUFFER_OVERFLOW with MTU-sized buffers.
+     */
+    private static final int MAX_CBC_PADDING = 16;
 
     private static final List<HiTlsCipherSuite> SUPPORTED;
     private static final Map<String, HiTlsCipherSuite> BY_NAME;
