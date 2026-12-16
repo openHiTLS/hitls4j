@@ -16,6 +16,8 @@
 package org.openhitls.crypto.jce.pqc;
 
 import org.openhitls.crypto.BaseTest;
+import org.openhitls.crypto.core.CryptoConstants;
+import org.openhitls.crypto.core.pqc.SLHDSAImpl;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.spec.SLHDSAParameterSpec;
 import org.openhitls.crypto.jce.spec.SLHDSAPrivateKeySpec;
@@ -232,6 +234,21 @@ public class SLHDSATest extends BaseTest {
     }
 
     @Test
+    public void testDefaultPreHashUsesSha256() {
+        String parameterSet = "SLH-DSA-SHA2-128f";
+        byte[] data = "SLH-DSA".getBytes(StandardCharsets.UTF_8);
+        SLHDSASignatureParameterSpec params = new SLHDSASignatureParameterSpec(false, true, null);
+        try (SLHDSAImpl signer = new SLHDSAImpl(parameterSet);
+             SLHDSAImpl sha256 = new SLHDSAImpl(parameterSet, CryptoConstants.HASH_ALG_SHA256,
+                     signer.getPublicKey(), null)) {
+            byte[] signature = signer.signData(data, params);
+            assertTrue(sha256.verifySignature(data, signature, params));
+            assertTrue(signer.verifySignature(data, signature, params));
+            assertFalse(sha256.verifySignature(data, signature, new SLHDSASignatureParameterSpec(false, false, null)));
+        }
+    }
+
+    @Test
     public void testSignatureAndVerificationWithPreHash() throws Exception {
         // generate keyPair
         KeyPairGenerator keyGen = KeyPairGenerator.getInstance("SLH-DSA", HiTls4jProvider.PROVIDER_NAME);
@@ -276,8 +293,15 @@ public class SLHDSATest extends BaseTest {
         verifier.setParameter(new SLHDSASignatureParameterSpec(false, false, context));
         verifier.initVerify(keyPair.getPublic());
         verifier.update(data);
-        boolean result = verifier.verify(signature);
-        assertTrue(result);
+        assertTrue(verifier.verify(signature));
+        verifier.setParameter(null);
+        verifier.update(data);
+        assertFalse(verifier.verify(signature));
+
+        signer.setParameter(new SLHDSASignatureParameterSpec(false, false, new byte[0]));
+        signer.update(data);
+        verifier.update(data);
+        assertTrue(verifier.verify(signer.sign()));
     }
 
     @Test
@@ -450,5 +474,25 @@ public class SLHDSATest extends BaseTest {
         verifier.update(data);
         boolean result = verifier.verify(signature);
         assertTrue(result);
+    }
+
+    @Test
+    public void testSLHDSARejectsOversizedContext() {
+        try {
+            new SLHDSASignatureParameterSpec(false, false, new byte[256]);
+            fail("Expected IllegalArgumentException for oversized context");
+        } catch (IllegalArgumentException expected) {
+            // Expected.
+        }
+    }
+
+    @Test
+    public void testSLHDSAProviderRegistrations() throws Exception {
+        assertNotNull(Signature.getInstance("SM3withSLHDSA", HiTls4jProvider.PROVIDER_NAME));
+        assertNotNull(Signature.getInstance("SHA256withSLHDSA", HiTls4jProvider.PROVIDER_NAME));
+        assertNotNull(Signature.getInstance("SHA384withSLHDSA", HiTls4jProvider.PROVIDER_NAME));
+        assertNotNull(Signature.getInstance("SHA512withSLHDSA", HiTls4jProvider.PROVIDER_NAME));
+        assertNotNull(Signature.getInstance("SHAKE128withSLHDSA", HiTls4jProvider.PROVIDER_NAME));
+        assertNotNull(Signature.getInstance("SHAKE256withSLHDSA", HiTls4jProvider.PROVIDER_NAME));
     }
 }

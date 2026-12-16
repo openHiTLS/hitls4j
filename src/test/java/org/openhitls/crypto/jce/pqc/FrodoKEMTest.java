@@ -16,6 +16,7 @@
 package org.openhitls.crypto.jce.pqc;
 
 import org.junit.Test;
+import org.openhitls.crypto.core.pqc.FrodoKEMImpl;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.spec.FrodoKEMGenParameterSpec;
 import org.openhitls.crypto.jce.spec.FrodoKEMParameterSpec;
@@ -224,6 +225,39 @@ public class FrodoKEMTest {
             fail("Expected IllegalStateException for non-final FrodoKEM phase");
         } catch (IllegalStateException expected) {
             // Expected.
+        }
+    }
+
+    @Test
+    public void testImportedKeysAreDefensivelyCopied() {
+        FrodoKEMImpl generated = new FrodoKEMImpl("FrodoKEM-640-SHAKE");
+        FrodoKEMImpl importedPublic = null;
+        FrodoKEMImpl importedPrivate = null;
+        try {
+            byte[] encapKey = generated.getEK();
+            byte[] decapKey = generated.getDk();
+            byte[] expectedEncapKey = encapKey.clone();
+            byte[] expectedDecapKey = decapKey.clone();
+            importedPublic = new FrodoKEMImpl("FrodoKEM-640-SHAKE", encapKey, null);
+            importedPrivate = new FrodoKEMImpl("FrodoKEM-640-SHAKE", null, decapKey);
+
+            encapKey[0] ^= 1;
+            decapKey[0] ^= 1;
+            importedPublic.getEK()[1] ^= 1;
+            importedPrivate.getDk()[1] ^= 1;
+            assertArrayEquals(expectedEncapKey, importedPublic.getEK());
+            assertArrayEquals(expectedDecapKey, importedPrivate.getDk());
+
+            byte[][] encapsulation = importedPublic.encapsulate();
+            assertArrayEquals(encapsulation[1], importedPrivate.decapsulate(encapsulation[0]));
+        } finally {
+            generated.close();
+            if (importedPublic != null) {
+                importedPublic.close();
+            }
+            if (importedPrivate != null) {
+                importedPrivate.close();
+            }
         }
     }
 }

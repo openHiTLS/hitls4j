@@ -223,10 +223,30 @@ public final class HiTls4jProvider extends Provider {
 
         put("KeyPairGenerator.ML-DSA", "org.openhitls.crypto.jce.key.generator.MLDSAKeyPairGenerator");
         put("AlgorithmParameters.ML-DSA", "org.openhitls.crypto.jce.param.MLDSAParameters");
+        put("Signature.ML-DSA", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA");
+        put("Signature.ML-DSA-44", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA44");
+        put("Signature.ML-DSA-65", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA65");
+        put("Signature.ML-DSA-87", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA87");
+        put("Signature.HashML-DSA", "org.openhitls.crypto.jce.signer.MLDSASigner$HashMLDSA");
+        put("Signature.HashML-DSA-44", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA44withSHA512");
+        put("Signature.HashML-DSA-65", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA65withSHA512");
+        put("Signature.HashML-DSA-87", "org.openhitls.crypto.jce.signer.MLDSASigner$MLDSA87withSHA512");
         put("Signature.SM3withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SM3withMLDSA");
         put("Signature.SHA256withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SHA256withMLDSA");
         put("Signature.SHA384withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SHA384withMLDSA");
-        put("Signature.SHA512withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SHA512withMLDSA");
+        put("Alg.Alias.Signature.MLDSA", "ML-DSA");
+        put("Alg.Alias.Signature.MLDSA44", "ML-DSA-44");
+        put("Alg.Alias.Signature.MLDSA65", "ML-DSA-65");
+        put("Alg.Alias.Signature.MLDSA87", "ML-DSA-87");
+        put("Alg.Alias.Signature.HASHMLDSA", "HashML-DSA");
+        put("Alg.Alias.Signature.HASH-ML-DSA", "HashML-DSA");
+        put("Alg.Alias.Signature.ML-DSA-44-WITH-SHA512", "HashML-DSA-44");
+        put("Alg.Alias.Signature.ML-DSA-65-WITH-SHA512", "HashML-DSA-65");
+        put("Alg.Alias.Signature.ML-DSA-87-WITH-SHA512", "HashML-DSA-87");
+        put("Alg.Alias.Signature.SHA512withMLDSA", "HashML-DSA");
+        put("Alg.Alias.Signature.SHA512WITHMLDSA44", "HashML-DSA-44");
+        put("Alg.Alias.Signature.SHA512WITHMLDSA65", "HashML-DSA-65");
+        put("Alg.Alias.Signature.SHA512WITHMLDSA87", "HashML-DSA-87");
         put("KeyFactory.ML-DSA", "org.openhitls.crypto.jce.key.factory.MLDSAKeyFactory");
 
         put("KeyPairGenerator.ML-KEM", "org.openhitls.crypto.jce.key.generator.MLKEMKeyPairGenerator");

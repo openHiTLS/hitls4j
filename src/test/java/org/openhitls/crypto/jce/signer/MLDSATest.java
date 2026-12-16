@@ -20,6 +20,8 @@ import static org.junit.Assert.*;
 import org.junit.Test;
 
 import org.openhitls.crypto.BaseTest;
+import org.openhitls.crypto.core.CryptoConstants;
+import org.openhitls.crypto.core.pqc.MLDSAImpl;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.spec.MLDSAGenParameterSpec;
 import org.openhitls.crypto.jce.spec.MLDSAParameterSpec;
@@ -44,8 +46,7 @@ public class MLDSATest extends BaseTest {
     public void testKeyGeneration() throws Exception {
         KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
         for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            MLDSAGenParameterSpec paramSpec = new MLDSAGenParameterSpec(parameterSet);
-            keyGen.initialize(paramSpec, new SecureRandom());
+            keyGen.initialize(getParameterSpec(parameterSet));
             KeyPair keyPair = keyGen.generateKeyPair();
             PublicKey publicKey = keyPair.getPublic();
             PrivateKey privateKey = keyPair.getPrivate();
@@ -62,43 +63,8 @@ public class MLDSATest extends BaseTest {
     }
 
     @Test
-    public void testSignatureGeneration() throws Exception {
-        for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
-
-            // Generate key pair
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            keyGen.initialize(mldsaParameterSpec, new SecureRandom());
-            KeyPair keyPair = keyGen.generateKeyPair();
-
-            // Sign data
-            byte[] data = "Test data".getBytes();
-            Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            signer.initSign(keyPair.getPrivate());
-            signer.update(data);
-            byte[] signature = signer.sign();
-
-            // Verify signature
-            signer.initVerify(keyPair.getPublic());
-            signer.update(data);
-            boolean verified = signer.verify(signature);
-            assertTrue(verified);
-
-            // Verify with modified data should fail
-            data[0] ^= 1;
-            signer.update(data);
-            verified = signer.verify(signature);
-            assertFalse(verified);
-        }
-    }
-
-    @Test
     public void testSignResetsBufferForReuse() throws Exception {
-        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-        keyGen.initialize(new MLDSAGenParameterSpec("ML-DSA-44"), new SecureRandom());
-        KeyPair keyPair = keyGen.generateKeyPair();
+        KeyPair keyPair = generateKeyPair("ML-DSA-44");
 
         byte[] previous = "previous-message".getBytes(StandardCharsets.UTF_8);
         byte[] current = "current-message".getBytes(StandardCharsets.UTF_8);
@@ -116,6 +82,7 @@ public class MLDSATest extends BaseTest {
         verifier.update(previous);
         assertTrue(verifier.verify(previousSignature));
 
+        verifier.initVerify(keyPair.getPublic());
         verifier.update(current);
         assertTrue("Reused signer should sign only the new message", verifier.verify(currentSignature));
 
@@ -126,9 +93,7 @@ public class MLDSATest extends BaseTest {
 
     @Test
     public void testVerifyResetsBufferForReuse() throws Exception {
-        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-        keyGen.initialize(new MLDSAGenParameterSpec("ML-DSA-44"), new SecureRandom());
-        KeyPair keyPair = keyGen.generateKeyPair();
+        KeyPair keyPair = generateKeyPair("ML-DSA-44");
 
         byte[] previous = "previous-message".getBytes(StandardCharsets.UTF_8);
         byte[] current = "current-message".getBytes(StandardCharsets.UTF_8);
@@ -158,36 +123,9 @@ public class MLDSATest extends BaseTest {
     }
 
     @Test
-    public void testSM3withMLDSASignatureGeneration() throws Exception {
-        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-        keyGen.initialize(new MLDSAGenParameterSpec("ML-DSA-44"), new SecureRandom());
-        KeyPair keyPair = keyGen.generateKeyPair();
-        byte[] data = "Test data".getBytes(StandardCharsets.UTF_8);
-
-        Signature signer = Signature.getInstance("SM3withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-        signer.initSign(keyPair.getPrivate());
-        signer.update(data);
-        byte[] signature = signer.sign();
-
-        Signature verifier = Signature.getInstance("SM3withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-        verifier.initVerify(keyPair.getPublic());
-        verifier.update(data);
-        assertTrue(verifier.verify(signature));
-    }
-
-    @Test
     public void testMLDSASignatureVerification() throws Exception {
         for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
-
-            // Generate key pair
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            keyGen.initialize(mldsaParameterSpec, new SecureRandom());
-            KeyPair keyPair = keyGen.generateKeyPair();
-
+            KeyPair keyPair = generateKeyPair(parameterSet);
             // Test with different data sizes
             testWithData("Test data!", keyPair);  // Short message
             testWithData(String.join("", Collections.nCopies(1000, "A")), keyPair);  // Longer message
@@ -197,8 +135,8 @@ public class MLDSATest extends BaseTest {
     private void testWithData(String dataString, KeyPair keyPair) throws Exception {
         byte[] data = dataString.getBytes(StandardCharsets.UTF_8);
 
-        // Sign the data
         Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
+        signer.setParameter(new MLDSASignatureParameterSpec(false, true, false, null));
         signer.initSign(keyPair.getPrivate());
         signer.update(data);
         byte[] signature = signer.sign();
@@ -216,9 +154,7 @@ public class MLDSATest extends BaseTest {
         assertFalse(signer.verify(signature));
 
         // Verify with wrong public key
-        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-        keyGen.initialize(new MLDSAGenParameterSpec("ML-DSA-44"), new SecureRandom());
-        KeyPair anotherKeyPair = keyGen.generateKeyPair();
+        KeyPair anotherKeyPair = generateKeyPair("ML-DSA-44");
         signer.initVerify(anotherKeyPair.getPublic());
         signer.update(data);
         assertFalse(signer.verify(signature));
@@ -227,25 +163,15 @@ public class MLDSATest extends BaseTest {
     @Test
     public void testSignatureGenerationWithDeterministicFlag() throws Exception {
         for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
-
-            // Generate key pair
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            keyGen.initialize(mldsaParameterSpec, new SecureRandom());
-            KeyPair keyPair = keyGen.generateKeyPair();
-
-            // Sign data with deterministic
-            MLDSASignatureParameterSpec signatureParamSpec = new MLDSASignatureParameterSpec(true, false, false, null);
-            Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            byte[] data = "Test data".getBytes(StandardCharsets.UTF_8);
-            signer.setParameter(signatureParamSpec);
+            KeyPair keyPair = generateKeyPair(parameterSet);
+            Signature signer = Signature.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
+            signer.setParameter(new MLDSASignatureParameterSpec(true, false, false, null));
             signer.initSign(keyPair.getPrivate());
+            byte[] data = "Test data".getBytes(StandardCharsets.UTF_8);
             signer.update(data);
             byte[] signature = signer.sign();
-
+            signer.update(data);
+            assertArrayEquals(signature, signer.sign());
             signer.initVerify(keyPair.getPublic());
             signer.update(data);
             assertTrue(signer.verify(signature));
@@ -253,95 +179,199 @@ public class MLDSATest extends BaseTest {
     }
 
     @Test
-    public void testMLDSASignatureGenerationWithPreHashFlag() throws Exception {
-        for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
-
-            // Generate key pair
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            keyGen.initialize(mldsaParameterSpec, new SecureRandom());
-            KeyPair keyPair = keyGen.generateKeyPair();
-
-            // signature with preHashed data
-            byte[] data = "Test data".getBytes(StandardCharsets.UTF_8);
-            MLDSASignatureParameterSpec signatureParamSpec = new MLDSASignatureParameterSpec(false, true, false, null);
-            Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            signer.setParameter(signatureParamSpec);
-            signer.initSign(keyPair.getPrivate());
-            signer.update(data);
-            byte[] signature = signer.sign();
-
-            // verify signature with preHashed data
-            Signature verifier = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            verifier.setParameter(signatureParamSpec);
-            verifier.initVerify(keyPair.getPublic());
-            verifier.update(data);
-            assertTrue(verifier.verify(signature));
-        }
-    }
-
-    @Test
     public void testMLDSASignatureGenerationWithContext() throws Exception {
+        byte[] data = "Test data".getBytes(StandardCharsets.UTF_8);
+        byte[] context = new byte[255];
+        MLDSASignatureParameterSpec params = new MLDSASignatureParameterSpec(false, false, false, context);
+        context[0] = 1;
+        MLDSASignatureParameterSpec other = new MLDSASignatureParameterSpec(false, false, false, context);
         for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
-
-            // Generate key pair
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            keyGen.initialize(mldsaParameterSpec, new SecureRandom());
-            KeyPair keyPair = keyGen.generateKeyPair();
-
-            byte[] data = "Test data".getBytes(StandardCharsets.UTF_8);
-            byte[] context = "context".getBytes(StandardCharsets.UTF_8);
-            MLDSASignatureParameterSpec signatureParamSpec = new MLDSASignatureParameterSpec(false, false, false, context);
-            Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            signer.setParameter(signatureParamSpec);
+            KeyPair keyPair = generateKeyPair(parameterSet);
+            Signature signer = Signature.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
+            signer.setParameter(params);
             signer.initSign(keyPair.getPrivate());
             signer.update(data);
             byte[] signature = signer.sign();
 
-            Signature verifier = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
+            Signature verifier = Signature.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
             verifier.initVerify(keyPair.getPublic());
-            verifier.setParameter(signatureParamSpec);
+            verifier.setParameter(params);
             verifier.update(data);
             assertTrue(verifier.verify(signature));
+            verifier.setParameter(null);
+            verifier.update(data);
+            assertFalse(verifier.verify(signature));
+            verifier.setParameter(other);
+            verifier.update(data);
+            assertFalse(verifier.verify(signature));
+
+            signer.setParameter(null);
+            signer.update(data);
+            verifier.setParameter(new MLDSASignatureParameterSpec(false, false, false, new byte[0]));
+            verifier.update(data);
+            assertTrue(verifier.verify(signer.sign()));
         }
     }
 
     @Test
-    public void testMLDSASignatureGenerationWithExternalMuFlag() throws Exception {
+    public void testMLDSARejectsOversizedContext() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new MLDSASignatureParameterSpec(false, false, false, new byte[256]));
+    }
+
+    @Test
+    public void testMLDSASignatureNamesRejectModeOverrides() throws Exception {
+        Signature pure = Signature.getInstance("ML-DSA-44", HiTls4jProvider.PROVIDER_NAME);
+        Signature preHash = Signature.getInstance("HashML-DSA-44", HiTls4jProvider.PROVIDER_NAME);
+        assertThrows(InvalidAlgorithmParameterException.class,
+                () -> pure.setParameter(new MLDSASignatureParameterSpec(false, true, false, null)));
+        assertThrows(InvalidAlgorithmParameterException.class,
+                () -> preHash.setParameter(new MLDSASignatureParameterSpec(false, false, false, null)));
+    }
+
+    @Test
+    public void testMLDSAJcaRejectsExternalMuMode() throws Exception {
+        Signature signer = Signature.getInstance("ML-DSA-44", HiTls4jProvider.PROVIDER_NAME);
+        assertThrows(InvalidAlgorithmParameterException.class,
+                () -> signer.setParameter(new MLDSASignatureParameterSpec(false, false, true, null)));
+    }
+
+    @Test
+    public void testMLDSASignatureNames() throws Exception {
         for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
+            KeyPair keys = generateKeyPair(parameterSet);
+            String alias = parameterSet.replace("-", "");
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_NONE, "ML-DSA", "MLDSA");
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_NONE, parameterSet, alias);
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_SHA512, "HashML-DSA",
+                    "HASH-ML-DSA", "HASHMLDSA", "SHA512withMLDSA");
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_SHA512, "Hash" + parameterSet,
+                    parameterSet + "-WITH-SHA512", "SHA512WITH" + alias);
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_SHA384, "SHA384withMLDSA");
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_SHA256, "SHA256withMLDSA");
+            assertSignature(keys, parameterSet, CryptoConstants.HASH_ALG_SM3, "SM3withMLDSA");
+        }
+    }
 
-            // Generate key pair
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            keyGen.initialize(mldsaParameterSpec, new SecureRandom());
-            KeyPair keyPair = keyGen.generateKeyPair();
+    private void assertSignature(KeyPair keys, String parameterSet, int hash, String name, String... aliases)
+            throws Exception {
+        Signature signature = Signature.getInstance(name, HiTls4jProvider.PROVIDER_NAME);
+        Provider provider = signature.getProvider();
+        for (String alias : aliases) {
+            assertSame(alias, provider.getService("Signature", name), provider.getService("Signature", alias));
+        }
 
-            // Sign with external mu
-            byte[] data = hexStringToByteArray(
-                    "D9DFFBBD4191700AD4B00A0BFDC769A70500540A8157AB874F6D114CC35B8F90"
-                            + "F86F41F82074554850DD959F5F71509C0748AC4076671F1BD71C3297D9C1E769");
-            MLDSASignatureParameterSpec signatureParamSpec = new MLDSASignatureParameterSpec(false, false, true, null);
-            Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            signer.setParameter(signatureParamSpec);
-            signer.initSign(keyPair.getPrivate());
-            signer.update(data);
-            byte[] signature = signer.sign();
+        byte[] message = "ML-DSA signature names".getBytes(StandardCharsets.UTF_8);
+        signature.initSign(keys.getPrivate());
+        signature.update(message);
+        byte[] signed = signature.sign();
+        signature.initVerify(keys.getPublic());
+        signature.update(message);
+        assertTrue(name, signature.verify(signed));
 
-            Signature verifier = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            verifier.setParameter(signatureParamSpec);
-            verifier.initVerify(keyPair.getPublic());
-            verifier.update(data);
-            assertTrue(verifier.verify(signature));
+        MLDSASignatureParameterSpec params = new MLDSASignatureParameterSpec(
+                false, hash != CryptoConstants.HASH_ALG_NONE, false, null);
+        try (MLDSAImpl verifier = new MLDSAImpl(parameterSet, hash, keys.getPublic().getEncoded(), null)) {
+            assertTrue(name, verifier.verifySignature(message, signed, params));
+        }
+    }
+
+    @Test
+    public void testSM3RejectsSha256Signature() throws Exception {
+        KeyPair keys = generateKeyPair("ML-DSA-44");
+        byte[] data = "SM3".getBytes(StandardCharsets.UTF_8);
+        Signature sm3 = Signature.getInstance("SM3withMLDSA", HiTls4jProvider.PROVIDER_NAME);
+        sm3.initVerify(keys.getPublic());
+        sm3.update(data);
+        assertFalse(sm3.verify(signMessage(keys.getPrivate(), data)));
+    }
+
+    @Test
+    public void testMLDSAPureAndHashModesRemainSeparated() throws Exception {
+        byte[] data = "ML-DSA mode separation".getBytes(StandardCharsets.UTF_8);
+        KeyPair keyPair = generateKeyPair("ML-DSA-44");
+
+        Signature signer = Signature.getInstance("HashML-DSA-44", HiTls4jProvider.PROVIDER_NAME);
+        signer.initSign(keyPair.getPrivate());
+        signer.update(data);
+        byte[] signature = signer.sign();
+
+        Signature verifier = Signature.getInstance("ML-DSA-44", HiTls4jProvider.PROVIDER_NAME);
+        verifier.initVerify(keyPair.getPublic());
+        verifier.update(data);
+        assertFalse(verifier.verify(signature));
+    }
+
+    @Test
+    public void testMLDSASupportsEmptyMessages() throws Exception {
+        KeyPair keys = generateKeyPair("ML-DSA-44");
+        Signature signature = Signature.getInstance("ML-DSA-44", HiTls4jProvider.PROVIDER_NAME);
+        signature.initSign(keys.getPrivate());
+        byte[] implicit = signature.sign();
+        signature.update(new byte[0]);
+        byte[] explicit = signature.sign();
+
+        signature.initVerify(keys.getPublic());
+        assertTrue(signature.verify(explicit));
+        signature.update(new byte[0]);
+        assertTrue(signature.verify(implicit));
+    }
+
+    @Test
+    public void testMLDSAParameterSpecificSignatureRejectsWrongKey() throws Exception {
+        for (int i = 0; i < SUPPORTED_PARAMETERSETS.length; i++) {
+            String parameterSet = SUPPORTED_PARAMETERSETS[i];
+            KeyPair keys = generateKeyPair(SUPPORTED_PARAMETERSETS[(i + 1) % SUPPORTED_PARAMETERSETS.length]);
+            for (String name : new String[] {parameterSet, "Hash" + parameterSet}) {
+                Signature signature = Signature.getInstance(name, HiTls4jProvider.PROVIDER_NAME);
+                assertThrows(name, InvalidKeyException.class, () -> signature.initSign(keys.getPrivate()));
+                assertThrows(name, InvalidKeyException.class, () -> signature.initVerify(keys.getPublic()));
+            }
+        }
+    }
+
+    private MLDSAParameterSpec getParameterSpec(String parameterSet) throws Exception {
+        AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
+        params.init(new MLDSAGenParameterSpec(parameterSet));
+        return params.getParameterSpec(MLDSAParameterSpec.class);
+    }
+
+    private KeyPair generateKeyPair(String parameterSet) throws Exception {
+        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
+        keyGen.initialize(new MLDSAGenParameterSpec(parameterSet), new SecureRandom());
+        return keyGen.generateKeyPair();
+    }
+
+    @Test
+    public void testMLDSACoreSupportsExternalMuFlag() {
+        byte[] mu = new byte[64];
+        mu[0] = 1;
+        MLDSASignatureParameterSpec external = new MLDSASignatureParameterSpec(false, false, true, null);
+        MLDSASignatureParameterSpec pure = new MLDSASignatureParameterSpec(false, false, false, null);
+        for (String parameterSet : SUPPORTED_PARAMETERSETS) {
+            try (MLDSAImpl signer = new MLDSAImpl(parameterSet);
+                 MLDSAImpl verifier = new MLDSAImpl(parameterSet, CryptoConstants.HASH_ALG_NONE,
+                         signer.getPublicKey(), null)) {
+                byte[] signature = signer.signData(mu, external);
+                assertTrue(verifier.verifySignature(mu, signature, external));
+                assertFalse(verifier.verifySignature(new byte[64], signature, external));
+                assertFalse(verifier.verifySignature(mu, signature, pure));
+            }
+        }
+    }
+
+    @Test
+    public void testMLDSACoreRejectsInvalidPreHashAlgorithms() {
+        MLDSASignatureParameterSpec params = new MLDSASignatureParameterSpec(false, true, false, null);
+        byte[] data = {1};
+        try (MLDSAImpl signer = new MLDSAImpl("ML-DSA-44", CryptoConstants.HASH_ALG_SHA256)) {
+            byte[] signature = signer.signData(data, params);
+            for (int hash : new int[] {-1, CryptoConstants.HASH_ALG_NONE, CryptoConstants.HASH_ALG_SHAKE256 + 1}) {
+                try (MLDSAImpl key = new MLDSAImpl("ML-DSA-44", hash, signer.getPublicKey(), signer.getPrivateKey())) {
+                    assertThrows(IllegalArgumentException.class, () -> key.signData(data, params));
+                    assertThrows(IllegalArgumentException.class, () -> key.verifySignature(data, signature, params));
+                }
+            }
         }
     }
 
@@ -379,53 +409,6 @@ public class MLDSATest extends BaseTest {
     }
 
     @Test
-    public void testMLDSASignatureGenerationWithGivenKeyData() throws Exception {
-        for (String parameterSet : SUPPORTED_PARAMETERSETS) {
-            // convert hex string key data to byte array
-            byte[] pubKey;
-            byte[] privKey;
-            if (parameterSet.equals("ML-DSA-44")) {
-                pubKey = hexStringToByteArray(pk_44);
-                privKey = hexStringToByteArray(sk_44);
-            } else if (parameterSet.equals("ML-DSA-65")) {
-                pubKey = hexStringToByteArray(pk_65);
-                privKey = hexStringToByteArray(sk_65);
-            } else {
-                pubKey = hexStringToByteArray(pk_87);
-                privKey = hexStringToByteArray(sk_87);
-            }
-
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
-
-            // Initialize public and private key
-            MLDSAPublicKeySpec pubKeySpec = new MLDSAPublicKeySpec(pubKey, mldsaParameterSpec);
-            MLDSAPrivateKeySpec privKeySpec = new MLDSAPrivateKeySpec(privKey, mldsaParameterSpec);
-
-            // Generate public and private key
-            KeyFactory keyFactory = KeyFactory.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            PublicKey publicKey = keyFactory.generatePublic(pubKeySpec);
-            PrivateKey privateKey = keyFactory.generatePrivate(privKeySpec);
-
-            byte[] data = "Test message for ML-DSA signature".getBytes(StandardCharsets.UTF_8);
-
-            // Sign data
-            Signature signer = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            signer.initSign(privateKey);
-            signer.update(data);
-            byte[] signature = signer.sign();
-
-            // Verify the signature
-            Signature verifier = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
-            verifier.initVerify(publicKey);
-            verifier.update(data);
-            assertTrue("Signature verification failed for " + parameterSet, verifier.verify(signature));
-        }
-    }
-
-    @Test
     public void testKeyRestore() throws Exception {
         for (String parameterSet : SUPPORTED_PARAMETERSETS) {
             // convert hex string key data to byte array
@@ -442,10 +425,7 @@ public class MLDSATest extends BaseTest {
                 privKey = hexStringToByteArray(sk_87);
             }
 
-            // Initialize ML-DSA parameters
-            AlgorithmParameters params = AlgorithmParameters.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-            params.init(new MLDSAGenParameterSpec(parameterSet));
-            MLDSAParameterSpec mldsaParameterSpec = params.getParameterSpec(MLDSAParameterSpec.class);
+            MLDSAParameterSpec mldsaParameterSpec = getParameterSpec(parameterSet);
 
             // Initialize public and private key
             MLDSAPublicKeySpec pubKeySpec = new MLDSAPublicKeySpec(pubKey, mldsaParameterSpec);
@@ -456,8 +436,11 @@ public class MLDSATest extends BaseTest {
             PublicKey publicKey = keyFactory.generatePublic(pubKeySpec);
             PrivateKey privateKey = keyFactory.generatePrivate(privKeySpec);
 
-            assertNotNull("Public key should not be null for " + parameterSet, publicKey);
-            assertNotNull("Private key should not be null for " + parameterSet, privateKey);
+            byte[] message = "Restored ML-DSA key".getBytes(StandardCharsets.UTF_8);
+            Signature verifier = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
+            verifier.initVerify(publicKey);
+            verifier.update(message);
+            assertTrue(parameterSet, verifier.verify(signMessage(privateKey, message)));
 
             // Test key conversion back to specs
             MLDSAPublicKeySpec pubSpecResult = keyFactory.getKeySpec(publicKey, MLDSAPublicKeySpec.class);
@@ -494,9 +477,7 @@ public class MLDSATest extends BaseTest {
 
     @Test
     public void testMLDSARejectsWrongKeyAndParameterTypes() throws Exception {
-        KeyPairGenerator rsaKeyGen = KeyPairGenerator.getInstance("RSA", HiTls4jProvider.PROVIDER_NAME);
-        rsaKeyGen.initialize(2048);
-        KeyPair rsaKeyPair = rsaKeyGen.generateKeyPair();
+        KeyPair rsaKeyPair = generateRsaKeyPair();
         Signature signature = Signature.getInstance("SHA256withMLDSA", HiTls4jProvider.PROVIDER_NAME);
 
         try {
@@ -520,7 +501,7 @@ public class MLDSATest extends BaseTest {
 
     @Test
     public void testMLDSAFailedInitPreservesPreviousState() throws Exception {
-        KeyPair mldsaKeyPair = generateMLDSAKeyPair();
+        KeyPair mldsaKeyPair = generateKeyPair("ML-DSA-44");
         KeyPair rsaKeyPair = generateRsaKeyPair();
         byte[] data = "MLDSA state after failed init".getBytes(StandardCharsets.UTF_8);
 
@@ -550,12 +531,6 @@ public class MLDSATest extends BaseTest {
         }
         assertTrue("Failed initVerify must leave the previous verification state usable",
                 verifier.verify(signature));
-    }
-
-    private static KeyPair generateMLDSAKeyPair() throws Exception {
-        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("ML-DSA", HiTls4jProvider.PROVIDER_NAME);
-        keyGen.initialize(new MLDSAGenParameterSpec("ML-DSA-44"), new SecureRandom());
-        return keyGen.generateKeyPair();
     }
 
     private static KeyPair generateRsaKeyPair() throws Exception {
