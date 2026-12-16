@@ -234,7 +234,6 @@ public final class HiTls4jProvider extends Provider {
         put("Signature.SM3withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SM3withMLDSA");
         put("Signature.SHA256withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SHA256withMLDSA");
         put("Signature.SHA384withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SHA384withMLDSA");
-        put("Signature.SHA512withMLDSA", "org.openhitls.crypto.jce.signer.MLDSASigner$SHA512withMLDSA");
         put("Alg.Alias.Signature.MLDSA", "ML-DSA");
         put("Alg.Alias.Signature.MLDSA44", "ML-DSA-44");
         put("Alg.Alias.Signature.MLDSA65", "ML-DSA-65");
@@ -244,7 +243,7 @@ public final class HiTls4jProvider extends Provider {
         put("Alg.Alias.Signature.ML-DSA-44-WITH-SHA512", "HashML-DSA-44");
         put("Alg.Alias.Signature.ML-DSA-65-WITH-SHA512", "HashML-DSA-65");
         put("Alg.Alias.Signature.ML-DSA-87-WITH-SHA512", "HashML-DSA-87");
-        put("Alg.Alias.Signature.SHA512WITHMLDSA", "SHA512withMLDSA");
+        put("Alg.Alias.Signature.SHA512withMLDSA", "HashML-DSA");
         put("Alg.Alias.Signature.SHA512WITHMLDSA44", "HashML-DSA-44");
         put("Alg.Alias.Signature.SHA512WITHMLDSA65", "HashML-DSA-65");
         put("Alg.Alias.Signature.SHA512WITHMLDSA87", "HashML-DSA-87");

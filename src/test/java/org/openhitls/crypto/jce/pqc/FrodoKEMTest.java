@@ -243,12 +243,10 @@ public class FrodoKEMTest {
 
             encapKey[0] ^= 1;
             decapKey[0] ^= 1;
+            importedPublic.getEK()[1] ^= 1;
+            importedPrivate.getDk()[1] ^= 1;
             assertArrayEquals(expectedEncapKey, importedPublic.getEK());
             assertArrayEquals(expectedDecapKey, importedPrivate.getDk());
-
-            byte[] returnedEncapKey = importedPublic.getEK();
-            returnedEncapKey[0] ^= 1;
-            assertArrayEquals(expectedEncapKey, importedPublic.getEK());
 
             byte[][] encapsulation = importedPublic.encapsulate();
             assertArrayEquals(encapsulation[1], importedPrivate.decapsulate(encapsulation[0]));

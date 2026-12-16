@@ -42,93 +42,81 @@ public class MLDSASigner extends SignatureSpi {
     private byte[] buffer;
     private final SignatureState state = new SignatureState();
     private final int hashAlgorithm;
-    private final boolean defaultPreHash;
     private final String requiredParameterSet;
+    private final MLDSASignatureParameterSpec defaultParams;
     private MLDSASignatureParameterSpec signParams;
 
-    public MLDSASigner(String algorithm) {
-        this(algorithm, true, null);
-    }
-
-    private MLDSASigner(String algorithm, boolean defaultPreHash, String requiredParameterSet) {
-        this(getHashAlgorithm(algorithm), defaultPreHash, requiredParameterSet);
-    }
-
-    private MLDSASigner(int hashAlgorithm, boolean defaultPreHash, String requiredParameterSet) {
+    private MLDSASigner(int hashAlgorithm, String requiredParameterSet) {
         this.hashAlgorithm = hashAlgorithm;
-        this.defaultPreHash = defaultPreHash;
         this.requiredParameterSet = requiredParameterSet;
+        this.defaultParams = new MLDSASignatureParameterSpec(
+                false, hashAlgorithm != CryptoConstants.HASH_ALG_NONE, false, null);
+        this.signParams = defaultParams;
     }
 
     public static final class MLDSA extends MLDSASigner {
         public MLDSA() {
-            super(CryptoConstants.HASH_ALG_NONE, false, null);
+            super(CryptoConstants.HASH_ALG_NONE, null);
         }
     }
 
     public static final class MLDSA44 extends MLDSASigner {
         public MLDSA44() {
-            super(CryptoConstants.HASH_ALG_NONE, false, "ML-DSA-44");
+            super(CryptoConstants.HASH_ALG_NONE, "ML-DSA-44");
         }
     }
 
     public static final class MLDSA65 extends MLDSASigner {
         public MLDSA65() {
-            super(CryptoConstants.HASH_ALG_NONE, false, "ML-DSA-65");
+            super(CryptoConstants.HASH_ALG_NONE, "ML-DSA-65");
         }
     }
 
     public static final class MLDSA87 extends MLDSASigner {
         public MLDSA87() {
-            super(CryptoConstants.HASH_ALG_NONE, false, "ML-DSA-87");
+            super(CryptoConstants.HASH_ALG_NONE, "ML-DSA-87");
         }
     }
 
     public static final class HashMLDSA extends MLDSASigner {
         public HashMLDSA() {
-            super("SHA512", true, null);
+            super(CryptoConstants.HASH_ALG_SHA512, null);
         }
     }
 
     public static final class MLDSA44withSHA512 extends MLDSASigner {
         public MLDSA44withSHA512() {
-            super("SHA512", true, "ML-DSA-44");
+            super(CryptoConstants.HASH_ALG_SHA512, "ML-DSA-44");
         }
     }
 
     public static final class MLDSA65withSHA512 extends MLDSASigner {
         public MLDSA65withSHA512() {
-            super("SHA512", true, "ML-DSA-65");
+            super(CryptoConstants.HASH_ALG_SHA512, "ML-DSA-65");
         }
     }
 
     public static final class MLDSA87withSHA512 extends MLDSASigner {
         public MLDSA87withSHA512() {
-            super("SHA512", true, "ML-DSA-87");
+            super(CryptoConstants.HASH_ALG_SHA512, "ML-DSA-87");
         }
     }
 
     public static final class SM3withMLDSA extends MLDSASigner {
         public SM3withMLDSA() {
-            super("SM3");
+            super(CryptoConstants.HASH_ALG_SM3, null);
         }
     }
 
     public static final class SHA256withMLDSA extends MLDSASigner {
         public SHA256withMLDSA() {
-            super("SHA256");
+            super(CryptoConstants.HASH_ALG_SHA256, null);
         }
     }
 
     public static final class SHA384withMLDSA extends MLDSASigner {
         public SHA384withMLDSA() {
-            super("SHA384");
-        }
-    }
-
-    public static final class SHA512withMLDSA extends MLDSASigner {
-        public SHA512withMLDSA() {
-            super("SHA512");
+            super(CryptoConstants.HASH_ALG_SHA384, null);
         }
     }
 
@@ -139,26 +127,9 @@ public class MLDSASigner extends SignatureSpi {
         }
         try {
             MLDSAPublicKeyImpl mldsaPublicKey = (MLDSAPublicKeyImpl) publicKey;
-            MLDSAParameterSpec params = mldsaPublicKey.getParams();
-            if (!(params instanceof MLDSANamedParamSpec)) {
-                throw new InvalidKeyException("Key parameters must be an instance of MLDSANamedParamSpec");
-            }
-            String parameterSetName = ((MLDSANamedParamSpec) params).getName();
-            validateParameterSet(parameterSetName);
-            if (signParams == null) {
-                signParams = defaultSignParams();
-            }
+            String parameterSetName = getParameterSet(mldsaPublicKey.getParams());
 
-            byte[] publicKeyEncoded = mldsaPublicKey.getEncoded();
-            MLDSAImpl newImpl = null;
-            try {
-                newImpl = new MLDSAImpl(parameterSetName, hashAlgorithm, publicKeyEncoded, null);
-                commitImpl(newImpl, false);
-                newImpl = null;
-            } catch (InvalidKeyException | RuntimeException e) {
-                NativeResourceUtil.closeSuppressing(newImpl, e);
-                throw e;
-            }
+            commitImpl(new MLDSAImpl(parameterSetName, hashAlgorithm, mldsaPublicKey.getEncoded(), null), false);
         } catch (InvalidKeyException e) {
             throw e;
         } catch (Exception e) {
@@ -178,26 +149,11 @@ public class MLDSASigner extends SignatureSpi {
         }
         try {
             MLDSAPrivateKeyImpl mldsaPrivateKey = (MLDSAPrivateKeyImpl) privateKey;
-            MLDSAParameterSpec params = mldsaPrivateKey.getParams();
-            if (!(params instanceof MLDSANamedParamSpec)) {
-                throw new InvalidKeyException("Key parameters must be an instance of MLDSANamedParamSpec");
-            }
-            String parameterSetName = ((MLDSANamedParamSpec) params).getName();
-            validateParameterSet(parameterSetName);
-            if (signParams == null) {
-                signParams = defaultSignParams();
-            }
+            String parameterSetName = getParameterSet(mldsaPrivateKey.getParams());
 
-            byte[] privateKeyEncoded = null;
-            MLDSAImpl newImpl = null;
+            byte[] privateKeyEncoded = mldsaPrivateKey.getEncoded();
             try {
-                privateKeyEncoded = mldsaPrivateKey.getEncoded();
-                newImpl = new MLDSAImpl(parameterSetName, hashAlgorithm, null, privateKeyEncoded);
-                commitImpl(newImpl, true);
-                newImpl = null;
-            } catch (InvalidKeyException | RuntimeException e) {
-                NativeResourceUtil.closeSuppressing(newImpl, e);
-                throw e;
+                commitImpl(new MLDSAImpl(parameterSetName, hashAlgorithm, null, privateKeyEncoded), true);
             } finally {
                 SensitiveDataUtil.clear(privateKeyEncoded);
             }
@@ -248,8 +204,13 @@ public class MLDSASigner extends SignatureSpi {
     }
 
     private void commitImpl(MLDSAImpl newImpl, boolean signing) throws InvalidKeyException {
-        mldsaImpl = NativeResourceUtil.replaceAfterClosing(mldsaImpl, newImpl,
-                failure -> new InvalidKeyException("Failed to close previous MLDSA context", failure));
+        try {
+            mldsaImpl = NativeResourceUtil.replaceAfterClosing(mldsaImpl, newImpl,
+                    failure -> new InvalidKeyException("Failed to close previous MLDSA context", failure));
+        } catch (InvalidKeyException | RuntimeException e) {
+            NativeResourceUtil.closeSuppressing(newImpl, e);
+            throw e;
+        }
         if (signing) {
             state.activateSigning(this::clearBuffer);
         } else {
@@ -266,7 +227,7 @@ public class MLDSASigner extends SignatureSpi {
     protected void engineSetParameter(AlgorithmParameterSpec params)
             throws InvalidAlgorithmParameterException {
         if (params == null) {
-            signParams = defaultSignParams();
+            signParams = defaultParams;
         } else if (params instanceof MLDSASignatureParameterSpec) {
             MLDSASignatureParameterSpec mldsaParams = (MLDSASignatureParameterSpec) params;
             validateSignatureParameters(mldsaParams);
@@ -281,28 +242,24 @@ public class MLDSASigner extends SignatureSpi {
         throw new InvalidParameterException("MLDSA not support get parameter");
     }
 
-    private MLDSASignatureParameterSpec defaultSignParams() {
-        return new MLDSASignatureParameterSpec(false, defaultPreHash, false, false, null);
-    }
-
     private void validateSignatureParameters(MLDSASignatureParameterSpec params)
             throws InvalidAlgorithmParameterException {
-        if (params.isEncodeFlag()) {
-            throw new InvalidAlgorithmParameterException(
-                    "ML-DSA encodeFlag is not supported by current native provider");
-        }
         if (params.isExternalMuFlag()) {
             throw new InvalidAlgorithmParameterException(
                     "ML-DSA external mu mode is not supported by JCA Signature algorithms");
         }
-        if (params.isPreHash() != defaultPreHash) {
-            throw new InvalidAlgorithmParameterException(defaultPreHash
+        if (params.isPreHash() != defaultParams.isPreHash()) {
+            throw new InvalidAlgorithmParameterException(defaultParams.isPreHash()
                     ? "HashML-DSA algorithms require pre-hash mode"
                     : "ML-DSA algorithms require pure mode");
         }
     }
 
-    private void validateParameterSet(String parameterSetName) throws InvalidKeyException {
+    private String getParameterSet(MLDSAParameterSpec params) throws InvalidKeyException {
+        if (!(params instanceof MLDSANamedParamSpec)) {
+            throw new InvalidKeyException("Key parameters must be an instance of MLDSANamedParamSpec");
+        }
+        String parameterSetName = ((MLDSANamedParamSpec) params).getName();
         if (!parameterSetName.matches("ML-DSA-(44|65|87)")) {
             throw new InvalidKeyException("Unsupported ML-DSA parameter set:" + parameterSetName);
         }
@@ -310,20 +267,6 @@ public class MLDSASigner extends SignatureSpi {
             throw new InvalidKeyException("Signature algorithm requires " + requiredParameterSet
                     + " key, but got " + parameterSetName);
         }
-    }
-
-    private static int getHashAlgorithm(String algorithm) {
-        switch (algorithm) {
-            case "SM3":
-                return CryptoConstants.HASH_ALG_SM3;
-            case "SHA256":
-                return CryptoConstants.HASH_ALG_SHA256;
-            case "SHA384":
-                return CryptoConstants.HASH_ALG_SHA384;
-            case "SHA512":
-                return CryptoConstants.HASH_ALG_SHA512;
-            default:
-                throw new IllegalArgumentException("Unsupported hash algorithm: " + algorithm);
-        }
+        return parameterSetName;
     }
 }

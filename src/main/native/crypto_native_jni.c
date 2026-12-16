@@ -982,7 +982,7 @@ static int getMdId(int hashAlg) {
     }
 }
 
-static int getMlSlhDsaMdId(int hashAlg) {
+static int getMlDsaMdId(int hashAlg) {
     return hashAlg == JAVA_HASH_ALG_NONE ? CRYPT_MD_MAX : getMdId(hashAlg);
 }
 
@@ -3987,7 +3987,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaSi
         return NULL;
     }
 
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMlDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeySign(pkey, mdId, (uint8_t *)inputData, inputLen, signBuf, &signLen);
     (*env)->ReleaseByteArrayElements(env, data, inputData, JNI_ABORT);
     if (ret != CRYPT_SUCCESS) {
@@ -4027,7 +4027,7 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaVeri
         return JNI_FALSE;
     }
 
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMlDsaMdId(hashAlg);
     ret = CRYPT_EAL_PkeyVerify(pkey, mdId, (uint8_t *)inputData, inputLen, (uint8_t *)signData, signLen);
 
     (*env)->ReleaseByteArrayElements(env, signature, signData, JNI_ABORT);
@@ -4036,28 +4036,21 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaVeri
     return (ret == CRYPT_SUCCESS) ? JNI_TRUE : JNI_FALSE;
 }
 
+static void setSignatureContext(JNIEnv *env, CRYPT_EAL_PkeyCtx *pkey, jbyteArray context) {
+    JByteArrayRef ref = {0};
+    if (!getByteArrayRef(env, context, &ref, "Failed to get signature context", false)) {
+        return;
+    }
+    int ret = CRYPT_EAL_PkeyCtrl(pkey, CRYPT_CTRL_SET_CTX_INFO, ref.len == 0 ? NULL : ref.bytes, ref.len);
+    releaseByteArrayRef(env, &ref, false);
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to set signature context", ret);
+    }
+}
+
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaSetCxt
   (JNIEnv *env, jclass cls, jlong nativeRef, jbyteArray context) {
-    if (context == NULL) {
-        return;
-    }
-
-    CRYPT_EAL_PkeyCtx *pkey = (CRYPT_EAL_PkeyCtx *)nativeRef;
-
-    // get context for native methods
-    jbyte *data = (*env)->GetByteArrayElements(env, context, NULL);
-    jsize dataLen = (*env)->GetArrayLength(env, context);
-    if (data == NULL) {
-        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Failed to get context data");
-        return;
-    }
-
-    int ret = CRYPT_EAL_PkeyCtrl(pkey, CRYPT_CTRL_SET_CTX_INFO, (uint8_t *)data, dataLen);
-    (*env)->ReleaseByteArrayElements(env, context, data, JNI_ABORT);
-    if (ret != CRYPT_SUCCESS) {
-        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to set MLDSA context", ret);
-    }
-    return;
+    setSignatureContext(env, (CRYPT_EAL_PkeyCtx *)nativeRef, context);
 }
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_mldsaSetDeterministic
@@ -4723,7 +4716,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaS
     }
 
     // sign data
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMdId(hashAlg);
     ret = CRYPT_EAL_PkeySign(pkey, mdId, (uint8_t *)inputData, inputLen, signBuf, &signLen);
     (*env)->ReleaseByteArrayElements(env, data, inputData, JNI_ABORT);
     if (ret != CRYPT_SUCCESS) {
@@ -4764,7 +4757,7 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaVer
         return JNI_FALSE;
     }
 
-    int mdId = getMlSlhDsaMdId(hashAlg);
+    int mdId = getMdId(hashAlg);
     ret = CRYPT_EAL_PkeyVerify(pkey, mdId, (uint8_t *)inputData, inputLen, (uint8_t *)signData, signLen);
 
     (*env)->ReleaseByteArrayElements(env, signature, signData, JNI_ABORT);
@@ -4795,26 +4788,7 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaSetPreH
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_CryptoNative_slhdsaSetCxt
   (JNIEnv *env, jclass cls, jlong nativeRef, jbyteArray context) {
-    if (context == NULL) {
-        return;
-    }
-
-    CRYPT_EAL_PkeyCtx *pkey = (CRYPT_EAL_PkeyCtx *)nativeRef;
-
-    // get context for native methods
-    jbyte *data = (*env)->GetByteArrayElements(env, context, NULL);
-    jsize dataLen = (*env)->GetArrayLength(env, context);
-    if (data == NULL) {
-        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Failed to get context data");
-        return;
-    }
-
-    int ret = CRYPT_EAL_PkeyCtrl(pkey, CRYPT_CTRL_SET_CTX_INFO, (uint8_t *)data, dataLen);
-    (*env)->ReleaseByteArrayElements(env, context, data, JNI_ABORT);
-    if (ret != CRYPT_SUCCESS) {
-        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Failed to set SLHDSA context", ret);
-    }
-    return;
+    setSignatureContext(env, (CRYPT_EAL_PkeyCtx *)nativeRef, context);
 }
 
 // ==================== FrodoKEM ====================
