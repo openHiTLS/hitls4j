@@ -38,7 +38,10 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -46,12 +49,15 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.openhitls.crypto.jce.provider.HiTls4jProvider;
+
 import javax.net.ssl.HandshakeCompletedEvent;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLProtocolException;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
@@ -584,6 +590,148 @@ public class HiTlsSocketTest extends BaseTest {
                 fail("closed");
             } catch (SocketException e) {
                 // expected
+            }
+        }
+    }
+
+    /** The native handle of the socket engine's connection: 0 once it has been released. */
+    private static long nativeConnection(SSLSocket socket) throws Exception {
+        java.lang.reflect.Field engineField = HiTlsSocket.class.getDeclaredField("engine");
+        engineField.setAccessible(true);
+        Object engine = engineField.get(socket);
+        java.lang.reflect.Field connField = HiTlsEngine.class.getDeclaredField("conn");
+        connField.setAccessible(true);
+        return connField.getLong(engine);
+    }
+
+    @Test(timeout = 60_000)
+    public void shutdownOutputSendsCloseNotifyAndKeepsReceiving() throws Exception {
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null)) {
+            try (SSLSocket socket = (SSLSocket) clientContext().getSocketFactory()
+                    .createSocket("localhost", server.port())) {
+                socket.setSoTimeout(TIMEOUT);
+                byte[] data = random(1000, 1);
+                socket.getOutputStream().write(data);
+                socket.getOutputStream().flush();
+                socket.shutdownOutput(); // our close_notify, then the TCP half-close
+                // The echo that the server wrote before its own close_notify must still arrive.
+                byte[] received = new byte[data.length];
+                new DataInputStream(socket.getInputStream()).readFully(received);
+                assertArrayEquals(data, received);
+                // Then the server's close_notify ends the stream.
+                assertEquals(-1, socket.getInputStream().read());
+                socket.close();
+                // Closing the socket releases the engine's native connection.
+                assertEquals(0, nativeConnection(socket));
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void endOfStreamWithoutCloseNotify() throws Exception {
+        // A transport that ends without the peer's close_notify is a plain end of stream by
+        // default. The property that turns it into a truncation error is read once when
+        // HiTlsSocket is loaded, so that path runs in a process of its own — see below.
+        assertEquals(-1, readAfterTruncation());
+    }
+
+    @Test(timeout = 60_000)
+    public void endOfStreamWithoutCloseNotifyIsAnErrorWhenThePropertyIsSet() throws Exception {
+        // The property is read once when the class is loaded, so the error path needs a JVM
+        // that starts with it — the way the reference implementation's tests run such a case
+        // ("othervm"): a class that is already loaded cannot be made to see another setting.
+        List<String> command = new ArrayList<>();
+        command.add(new File(new File(System.getProperty("java.home"), "bin"), "java").getPath());
+        command.add("-Dcom.sun.net.ssl.requireCloseNotify=true");
+        String nativePath = System.getProperty("openhitls.native.path");
+        if (nativePath != null && !nativePath.trim().isEmpty()) {
+            command.add("-Dopenhitls.native.path=" + nativePath);
+        }
+        String root = System.getProperty("openhitls.root");
+        if (root != null && !root.trim().isEmpty()) {
+            command.add("-Dopenhitls.root=" + root);
+        }
+        command.add("-cp");
+        command.add(System.getProperty("java.class.path"));
+        command.add(TruncationCheck.class.getName());
+
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String output;
+        try (InputStream processOutput = process.getInputStream()) {
+            ByteArrayOutputStream received = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            for (int read; (read = processOutput.read(buffer)) >= 0;) {
+                received.write(buffer, 0, read);
+            }
+            output = received.toString();
+        }
+        assertTrue(output, process.waitFor() == 0);
+        assertTrue(output, output.contains(TruncationCheck.TRUNCATION_REPORTED));
+    }
+
+    /**
+     * Runs the truncation scenario and returns what the read after the data reports: -1 for a
+     * plain end of stream, or the {@link SSLProtocolException} that the property asks for.
+     */
+    private static int readAfterTruncation() throws Exception {
+        final byte[] data = {1, 2, 3};
+        try (ServerSocket plainListener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Socket plainClient = new Socket(InetAddress.getLoopbackAddress(), plainListener.getLocalPort());
+            final Socket plainServer = plainListener.accept();
+            final SSLSocket server = (SSLSocket) serverContext(TestPki.server(TestPki.EC))
+                    .getSocketFactory()
+                    .createSocket(plainServer, "localhost", plainClient.getLocalPort(), true);
+            server.setUseClientMode(false);
+            try (SSLSocket client = (SSLSocket) clientContext().getSocketFactory()
+                    .createSocket(plainClient, "localhost", plainListener.getLocalPort(), true)) {
+                Thread serverThread = new Thread(() -> {
+                    try {
+                        server.setSoTimeout(TIMEOUT);
+                        server.startHandshake();
+                        server.getOutputStream().write(data);
+                        server.getOutputStream().flush();
+                        plainServer.close(); // the end of the stream, without close_notify
+                    } catch (IOException e) {
+                        // the client may have given up on this connection already
+                    }
+                }, "abrupt-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                client.setSoTimeout(TIMEOUT);
+                client.startHandshake();
+                byte[] received = new byte[data.length];
+                new DataInputStream(client.getInputStream()).readFully(received);
+                assertArrayEquals(data, received);
+                int read = client.getInputStream().read();
+                client.close();
+                serverThread.join(TIMEOUT);
+                return read;
+            } finally {
+                plainServer.close();
+            }
+        }
+    }
+
+    /**
+     * Runs in a process of its own, with the truncation property set: the read after the data
+     * must throw the {@link SSLProtocolException} the property asks for. Prints
+     * {@link #TRUNCATION_REPORTED} on success; any other outcome leaves a non-zero exit.
+     */
+    public static final class TruncationCheck {
+        static final String TRUNCATION_REPORTED = "truncation error reported";
+
+        public static void main(String[] args) throws Exception {
+            if (java.security.Security.getProvider(HiTls4jProvider.PROVIDER_NAME) == null) {
+                java.security.Security.addProvider(new HiTls4jProvider());
+            }
+            try {
+                int read = readAfterTruncation();
+                System.err.println("the end of the stream without close_notify was reported as " + read);
+                System.exit(1);
+            } catch (SSLProtocolException e) {
+                System.out.println(TRUNCATION_REPORTED);
+                System.exit(0);
             }
         }
     }

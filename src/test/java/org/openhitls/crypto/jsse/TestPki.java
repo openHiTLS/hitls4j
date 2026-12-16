@@ -154,6 +154,25 @@ final class TestPki {
         return identity;
     }
 
+    /**
+     * A self-signed leaf whose single iPAddress subject alternative name holds the name constraints
+     * subnet form: eight octets, an address and a mask, which the certificate parser accepts and
+     * turns into a string that is not an address literal. A hostile peer can present such a
+     * certificate; the check has to reject it without resolving anything.
+     */
+    static synchronized X509Certificate serverWithSubnetSan() {
+        X509Certificate cached = (X509Certificate) CACHE.get("subnet-san");
+        if (cached == null) {
+            KeyPair keyPair = generateKeyPair(EC);
+            long now = System.currentTimeMillis();
+            cached = issueCertificate("subnet", keyPair.getPublic(), "subnet", keyPair.getPrivate(), false,
+                null, null, new byte[][] {{(byte) 0xC0, 0, 2, 0, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0}},
+                now - HOUR, now + DAY);
+            CACHE.put("subnet-san", cached);
+        }
+        return cached;
+    }
+
     static synchronized Identity client(String keyAlgorithm) {
         String cacheKey = "client-" + keyAlgorithm;
         Identity identity = (Identity) CACHE.get(cacheKey);
@@ -241,6 +260,19 @@ final class TestPki {
     static X509Certificate issueCertificate(String subject, PublicKey subjectKey, String issuer,
             PrivateKey issuerKey, boolean ca, String[] dnsNames, String[] ipAddresses, long notBefore,
             long notAfter) {
+        return issueCertificate(subject, subjectKey, issuer, issuerKey, ca, dnsNames, ipAddresses, null,
+            notBefore, notAfter);
+    }
+
+    /**
+     * The variant that can also place raw octets in an iPAddress subject alternative name: the
+     * entries of {@code rawIpSans} are written as they are, without being looked at. That is how a
+     * hostile certificate carries values that are not addresses — the name constraints subnet form,
+     * which parses but whose string representation is not an address literal.
+     */
+    static X509Certificate issueCertificate(String subject, PublicKey subjectKey, String issuer,
+            PrivateKey issuerKey, boolean ca, String[] dnsNames, String[] ipAddresses, byte[][] rawIpSans,
+            long notBefore, long notAfter) {
         try {
             String signatureName;
             byte[] signatureAlgorithm;
@@ -277,6 +309,11 @@ final class TestPki {
             if (ipAddresses != null) {
                 for (String ipAddress : ipAddresses) {
                     names.write(der(0x87, java.net.InetAddress.getByName(ipAddress).getAddress()));
+                }
+            }
+            if (rawIpSans != null) {
+                for (byte[] rawIpSan : rawIpSans) {
+                    names.write(der(0x87, rawIpSan));
                 }
             }
             if (names.size() > 0) {
@@ -458,6 +495,36 @@ final class TestPki {
                 return delegate.getAcceptedIssuers();
             }
         }};
+    }
+
+    /** Plain trust manager that counts how often it is consulted before delegating. */
+    static final class CountingPlainTrustManager implements X509TrustManager {
+        private final X509TrustManager delegate;
+        final AtomicInteger serverChecks = new AtomicInteger();
+
+        CountingPlainTrustManager(TrustManager[] trustManagers) {
+            this.delegate = (X509TrustManager) trustManagers[0];
+        }
+
+        TrustManager[] asArray() {
+            return new TrustManager[] {this};
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            delegate.checkClientTrusted(chain, authType);
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            serverChecks.incrementAndGet();
+            delegate.checkServerTrusted(chain, authType);
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return delegate.getAcceptedIssuers();
+        }
     }
 
     // ---- DER ---------------------------------------------------------------------------------

@@ -630,6 +630,34 @@ public class HiTlsContextTest extends BaseTest {
             sessions.getSession(secondSession.getId()));
     }
 
+    @Test
+    public void invalidatingAServerSessionPreventsResumption() throws Exception {
+        // A server session also lives in the cache inside openHiTLS. invalidate() must drop it
+        // there too, otherwise the peer can resume it and skip the trust manager. TLS 1.2 resumes
+        // by session id, which is exactly the id the native cache is keyed by.
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
+        SSLContext serverContext = serverContext();
+
+        EnginePair first = pair(clientContext, serverContext, 4433);
+        first.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.server.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.handshake();
+        assertEquals(1, trust.serverChecks.get());
+        SSLSession serverSession = first.server.getSession();
+        assertTrue(serverSession.getId().length > 0);
+        first.close(first.client);
+
+        serverSession.invalidate();
+
+        EnginePair second = pair(clientContext, serverContext, 4433);
+        second.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        second.server.setEnabledProtocols(new String[] {"TLSv1.2"});
+        second.handshake();
+        second.close(second.client);
+        assertEquals("the invalidated server session must not resume", 2, trust.serverChecks.get());
+    }
+
     // ---- the "Default" context ---------------------------------------------------------------
 
     private static Map<String, String> setProperties(Map<String, String> values) {

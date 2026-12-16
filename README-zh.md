@@ -560,6 +560,7 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
 - 最大数据报为 1472 字节，除非 `SSLParameters.setMaximumPacketSize` 设置了另一限制（至少 208 字节）。该 setter 随 Java 9 引入；在 Java 8 上无法更改限制。
 - 重传由 openHiTLS 的定时器驱动。如果在握手状态为 `NEED_UNWRAP` 时没有数据报到达，请调用 `wrap`：一旦定时器到期，它会再次生成最后一个 flight。
 - DTLS 1.2 握手的最后一个 flight 没有任何确认。未收到它的对端会再次发送其 Finished，此时 `unwrap` 会报告 `NEED_WRAP`，尽管本端握手已经结束：像处理任何其他握手状态一样调用 `wrap`，并发送其产生的数据报。
+- DTLS 服务器会将其 HelloVerifyRequest cookie 绑定到提供给它的对端地址。请使用 `createSSLEngine(peerHost, peerPort)` 创建服务器引擎，以便 cookie 携带该地址；未提供对端地址创建的引擎会产生不含地址信息的 cookie。
 
 ### 密钥交换组（JSSE）
 
@@ -604,7 +605,23 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - 不暴露 TLCP、PSK 和 CCM_8 密码套件。
 - 不支持重协商。
 - 对端的 close_notify 会立即得到应答，因此连接无法半关闭。
-- `AlgorithmConstraints` 保留在参数中，但不会被协议栈应用；会话报告的签名算法列表是静态的。
+- 没有对端 close_notify 的流结束默认按正常结束上报。设置系统属性
+  `com.sun.net.ssl.requireCloseNotify` 后，改为抛出 `SSLProtocolException`。该属性在类加载时
+  读取一次，仅对 `SSLSocket` 生效；`SSLEngine` 使用者通过 `closeInbound()` 自行判断。
+- `jdk.tls.disabledAlgorithms` 中的名字（精确名和 `*` 通配，`include` 项会被解析）会过滤连接
+  可启用的协议版本、密码套件和密钥交换组，被禁用的名字不会被协商；被禁用的密码套件也会从支持
+  列表中移除，被禁用的协议或命名组则保留在支持列表中，与 SunJSSE 一致。当信任管理器是收不到
+  握手上下文的普通 `X509TrustManager` 时，该
+  属性还会像 SunJSSE 包装这类管理器时那样应用到证书链：签名算法会按其全名、哈希名或密钥算法
+  名被禁用（例如 `MD5` 会命中 `MD5withRSA`），`keySize < N` 条目会禁用低于该长度的证书密钥。
+  通过 `SSLParameters` 设置的 `AlgorithmConstraints` 会应用到同一条链。二者在选择协议、密码
+  套件和组时都不会被参考；`jdk.certpath.disabledAlgorithms` 属于证书路径验证器的职责，本提供
+  者不读取。会话报告的签名算法列表仍是静态的。
+- 主机名校验把地址当作字面字节序列解析，不做任何名字解析：字符串形式不是字面量的 iPAddress 条目
+  （例如恶意证书可能携带的名字约束 `a.b.c.d/m` 子网形式）会被拒绝，而不是交给解析器。IPv4 映射
+  的 IPv6 字面量与证书中的 IPv4 条目相互匹配；通配符只覆盖最左侧的整个 label，且不覆盖 `co.uk`
+  一类的多级公共后缀。后缀列表是 Public Suffix List 的尽力而为子集，且该限制施加于每一张证书，
+  而非像 SunJSSE 那样只施加于链到公共 CA 的证书。
 - 签名方案是 openHiTLS 的默认值。`SSLParameters.setSignatureSchemes` 以及
   `jdk.tls.client.SignatureSchemes` 和 `jdk.tls.server.SignatureSchemes` 系统属性不会被评估。
 - 不支持 `SSLSession.getPeerCertificateChain()`（已弃用的 `javax.security.cert` API）。
@@ -624,7 +641,7 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - 服务器会将要求客户端认证和不要求客户端认证时建立的会话分开保存。在另一设置下提供的会话不会被恢复：TLS 1.2 回退到完整握手，TLS 1.3 握手失败，客户端丢弃该会话。
 - 通过票据恢复后，服务器会话仅包含客户端的叶子证书。
 - 由票据承载的会话在线上没有标识符；此时 `SSLSession.getId()` 返回本地生成的标识符。
-- 服务器端的 `SSLSession.invalidate()` 不会从 openHiTLS 内部的缓存中移除会话，也不会撤销已签发的票据。
+- 服务器不签发 (D)TLS 1.2 会话票据，因此其会话以 session-id 为键；服务器端的 `SSLSession.invalidate()` 会从 openHiTLS 内部的缓存中移除该会话，对端便无法再恢复它。TLS 1.3 恢复使用票据，无法按 id 撤销：已签发的票据是加密的，由 openHiTLS 自行解析。
 
 服务器端：
 

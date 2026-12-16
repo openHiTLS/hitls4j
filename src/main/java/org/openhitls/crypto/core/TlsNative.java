@@ -191,6 +191,8 @@ public final class TlsNative {
 
     public static native void configSetSessionTimeout(long config, long seconds) throws SSLException;
 
+    public static native void configRemoveSession(long config, byte[] sessionId);
+
     // ---- connection setup ------------------------------------------------------------------
 
     /**

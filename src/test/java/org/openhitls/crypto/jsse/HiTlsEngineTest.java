@@ -26,12 +26,19 @@ import static org.junit.Assert.fail;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.AlgorithmConstraints;
+import java.security.AlgorithmParameters;
+import java.security.CryptoPrimitive;
+import java.security.Key;
+import java.security.Security;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.KeyManager;
@@ -1354,5 +1361,423 @@ public class HiTlsEngineTest extends BaseTest {
         } catch (SSLHandshakeException e) {
             // expected
         }
+    }
+
+    @Test
+    public void disabledAlgorithmsParseNamesCaseAndPattern() {
+        DisabledAlgorithms.Parsed parsed =
+            DisabledAlgorithms.parse("TLSv1.2, TLS_RSA_*, x25519, RSA keySize < 2048");
+        assertEquals(new HashSet<>(Arrays.asList("TLSV1.2", "TLS_RSA_*", "X25519")), parsed.names);
+        assertEquals(Collections.singletonMap("RSA", 2048), parsed.keySizes);
+    }
+
+    @Test
+    public void disabledAlgorithmsIncludePullsInAnotherProperty() {
+        String saved = Security.getProperty("hitls.test.disabledAlgorithms");
+        try {
+            Security.setProperty("hitls.test.disabledAlgorithms", "SECP256K1, X448");
+            assertEquals(new HashSet<>(Arrays.asList("SECP256K1", "X448", "TLSV1.1")),
+                DisabledAlgorithms.parse("include hitls.test.disabledAlgorithms, TLSv1.1").names);
+        } finally {
+            Security.setProperty("hitls.test.disabledAlgorithms", saved == null ? "" : saved);
+        }
+    }
+
+    @Test
+    public void jdkDisabledAlgorithmsFiltersNegotiation() throws Exception {
+        String saved = Security.getProperty("jdk.tls.disabledAlgorithms");
+        try {
+            Security.setProperty("jdk.tls.disabledAlgorithms",
+                "TLSv1.2, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, TLS_RSA_*, X25519, RSA keySize < 2048");
+            DisabledAlgorithms.reload();
+
+            SSLContext clientCtx = clientContext(TestPki.client(TestPki.EC));
+            SSLContext serverCtx = serverContext(TestPki.server(TestPki.EC));
+            SSLEngine engine = clientCtx.createSSLEngine("localhost", 1);
+            engine.setUseClientMode(true);
+            // The disabled protocol leaves the enabled list.
+            assertFalse(Arrays.asList(engine.getEnabledProtocols()).contains(TLS12));
+
+            SSLParameters parameters = engine.getSSLParameters();
+            parameters.setCipherSuites(new String[] {"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_RSA_WITH_AES_128_GCM_SHA256"});
+            PlatformApi.setNamedGroups(parameters, new String[] {"x25519", "secp256r1"});
+            engine.setSSLParameters(parameters);
+
+            List<String> suites = Arrays.asList(engine.getEnabledCipherSuites());
+            assertFalse("the disabled suite is not enabled",
+                suites.contains("TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"));
+            assertFalse("the wildcard rules the RSA key transport suite out",
+                suites.contains("TLS_RSA_WITH_AES_128_GCM_SHA256"));
+            assertTrue("an enabled suite is kept", suites.contains("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"));
+
+            // The named group API of SSLParameters came with Java 20; on an earlier runtime it is
+            // absent (setNamedGroups above was a no-op too) and the group filtering is then
+            // covered only by the handshake below.
+            String[] groups = PlatformApi.getNamedGroups(engine.getSSLParameters());
+            if (groups != null) {
+                assertFalse("the disabled group is not enabled", Arrays.asList(groups).contains("x25519"));
+                assertTrue("an enabled group is kept", Arrays.asList(groups).contains("secp256r1"));
+            }
+
+            // As in SunJSSE: a disabled cipher suite leaves the supported list too (exact and
+            // pattern), while a disabled protocol or named group stays listed as something the
+            // provider can do.
+            List<String> supportedSuites = Arrays.asList(engine.getSupportedCipherSuites());
+            assertFalse(supportedSuites.contains("TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"));
+            assertFalse(supportedSuites.contains("TLS_RSA_WITH_AES_128_GCM_SHA256"));
+            assertTrue(Arrays.asList(engine.getSupportedProtocols()).contains(TLS12));
+            String[] supportedGroups = PlatformApi.getNamedGroups(clientCtx.getSupportedSSLParameters());
+            if (supportedGroups != null) {
+                assertTrue("a disabled group stays supported", Arrays.asList(supportedGroups).contains("x25519"));
+            }
+
+            // What is left still negotiates: TLS 1.3 over another group.
+            EnginePair pair = EnginePair.tls(clientCtx, serverCtx);
+            pair.handshake();
+            assertEquals(TLS13, pair.client.getSession().getProtocol());
+        } finally {
+            Security.setProperty("jdk.tls.disabledAlgorithms", saved == null ? "" : saved);
+            DisabledAlgorithms.reload();
+        }
+    }
+
+    @Test
+    public void algorithmConstraintsRestrictTheServerCertificate() throws Exception {
+        AlgorithmConstraints rejectEc = new AlgorithmConstraints() {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm,
+                    AlgorithmParameters parameters) {
+                return !"EC".equals(algorithm);
+            }
+
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
+                    AlgorithmParameters parameters) {
+                return !"EC".equals(algorithm);
+            }
+
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
+                return !"EC".equals(key.getAlgorithm());
+            }
+        };
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null,
+            TestPki.plainTrustManagers(TestPki.trustRoot()));
+        EnginePair pair = EnginePair.tls(clientContext, serverContext(TestPki.server(TestPki.EC)));
+        SSLParameters parameters = pair.client.getSSLParameters();
+        parameters.setAlgorithmConstraints(rejectEc);
+        pair.client.setSSLParameters(parameters);
+        SSLException failure = pair.handshakeExpectingFailure();
+        assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+    }
+
+    @Test
+    public void keyConstraintChecksEveryKeyUsagePrimitive() throws Exception {
+        // SunJSSE assumes every key usage bit set when the extension is absent, so a constraint
+        // must permit the certificate key for every primitive. Each direction below rejects only
+        // one primitive and must still reject the key: a single-primitive check would let one of
+        // the two through.
+        for (final CryptoPrimitive rejected : new CryptoPrimitive[] {CryptoPrimitive.SIGNATURE,
+                CryptoPrimitive.KEY_AGREEMENT}) {
+            AlgorithmConstraints constraint = new AlgorithmConstraints() {
+                @Override
+                public boolean permits(Set<CryptoPrimitive> primitives, String algorithm,
+                        AlgorithmParameters parameters) {
+                    return true;
+                }
+
+                @Override
+                public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
+                        AlgorithmParameters parameters) {
+                    return true;
+                }
+
+                @Override
+                public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
+                    return !primitives.contains(rejected);
+                }
+            };
+            SSLContext clientContext = TestPki.hitlsContext("TLS", null,
+                TestPki.plainTrustManagers(TestPki.trustRoot()));
+            EnginePair pair = EnginePair.tls(clientContext, serverContext(TestPki.server(TestPki.EC)));
+            SSLParameters parameters = pair.client.getSSLParameters();
+            parameters.setAlgorithmConstraints(constraint);
+            pair.client.setSSLParameters(parameters);
+            SSLException failure = pair.handshakeExpectingFailure();
+            assertTrue(rejected + ": " + failure, hasCause(failure, CertificateException.class));
+        }
+    }
+
+    @Test
+    public void constraintChecksRunAfterTheTrustManagerAccepts() throws Exception {
+        // The stack wraps a plain trust manager: the manager accepts the chain first, and only
+        // then the constraint is applied. The counter proves that order, and the pass without a
+        // constraint proves the rejection came from the constraint, not a broken configuration.
+        AlgorithmConstraints rejectEc = new AlgorithmConstraints() {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm,
+                    AlgorithmParameters parameters) {
+                return !"EC".equals(algorithm);
+            }
+
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
+                    AlgorithmParameters parameters) {
+                return !"EC".equals(algorithm);
+            }
+
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
+                return !"EC".equals(key.getAlgorithm());
+            }
+        };
+        TestPki.CountingPlainTrustManager trust =
+            new TestPki.CountingPlainTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
+        SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+
+        EnginePair pair = EnginePair.tls(clientContext, serverContext);
+        SSLParameters parameters = pair.client.getSSLParameters();
+        parameters.setAlgorithmConstraints(rejectEc);
+        pair.client.setSSLParameters(parameters);
+        SSLException failure = pair.handshakeExpectingFailure();
+        assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+        assertEquals("the trust manager accepted the chain before the constraint rejected it", 1,
+            trust.serverChecks.get());
+
+        // Without a constraint the handshake goes through, and the manager saw the chain again.
+        pair = EnginePair.tls(clientContext, serverContext);
+        pair.handshake();
+        assertEquals(2, trust.serverChecks.get());
+    }
+
+    @Test
+    public void keySizesOfThePropertyHoldForAPlainTrustManager() throws Exception {
+        String saved = Security.getProperty("jdk.tls.disabledAlgorithms");
+        try {
+            SSLContext clientContext = TestPki.hitlsContext("TLS", null,
+                TestPki.plainTrustManagers(TestPki.trustRoot()));
+            SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+            // The server certificate and the chain above it carry P-256 keys: the entry a stock
+            // property carries ("EC keySize < 224") lets them pass, a higher bar does not.
+            Security.setProperty("jdk.tls.disabledAlgorithms", "EC keySize < 4096");
+            DisabledAlgorithms.reload();
+            EnginePair pair = EnginePair.tls(clientContext, serverContext);
+            SSLException failure = pair.handshakeExpectingFailure();
+            assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+
+            // A failed handshake caches nothing, so the pass below starts from a full handshake.
+            Security.setProperty("jdk.tls.disabledAlgorithms", "EC keySize < 224");
+            DisabledAlgorithms.reload();
+            pair = EnginePair.tls(clientContext, serverContext);
+            pair.handshake();
+        } finally {
+            Security.setProperty("jdk.tls.disabledAlgorithms", saved == null ? "" : saved);
+            DisabledAlgorithms.reload();
+        }
+    }
+
+    @Test
+    public void signatureAlgorithmsOfThePropertyHoldForAPlainTrustManager() throws Exception {
+        String saved = Security.getProperty("jdk.tls.disabledAlgorithms");
+        try {
+            SSLContext clientContext = TestPki.hitlsContext("TLS", null,
+                TestPki.plainTrustManagers(TestPki.trustRoot()));
+            SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+            // The chain is signed with SHA256withECDSA: an entry that names the whole algorithm
+            // rules it out, and so does one that names the hash or the key algorithm alone.
+            for (String entry : new String[] {"SHA256withECDSA", "SHA256", "ECDSA"}) {
+                Security.setProperty("jdk.tls.disabledAlgorithms", entry);
+                DisabledAlgorithms.reload();
+                EnginePair pair = EnginePair.tls(clientContext, serverContext);
+                SSLException failure = pair.handshakeExpectingFailure();
+                assertTrue(entry + ": " + failure, hasCause(failure, CertificateException.class));
+            }
+        } finally {
+            Security.setProperty("jdk.tls.disabledAlgorithms", saved == null ? "" : saved);
+            DisabledAlgorithms.reload();
+        }
+    }
+
+    // ---- closing, half-close and record limits ------------------------------------------------
+
+    /** The native handle of an engine's connection: 0 once the connection has been released. */
+    private static long nativeConnection(SSLEngine engine) throws Exception {
+        java.lang.reflect.Field field = HiTlsEngine.class.getDeclaredField("conn");
+        field.setAccessible(true);
+        return field.getLong(engine);
+    }
+
+    @Test
+    public void closedEnginesReleaseTheirNativeConnection() throws Exception {
+        // An orderly shutdown releases both engines' connections as they close.
+        EnginePair pair = pair(null);
+        pair.handshake();
+        pair.close(pair.client);
+        assertEquals("the initiator's connection must be released", 0, nativeConnection(pair.client));
+        assertEquals("the peer's connection must be released", 0, nativeConnection(pair.server));
+
+        // Closing without calling wrap() afterwards must not hold the connection until the
+        // garbage collector gets to it: what is still queued moves to Java memory, and wrap()
+        // serves it from there.
+        pair = pair(null);
+        pair.handshake();
+        pair.client.closeOutbound(); // queues our close_notify
+        try {
+            pair.client.closeInbound(); // both directions are closed, the queue is not empty
+            fail("the peer's close_notify has not arrived");
+        } catch (SSLException e) {
+            // expected: this engine is closing before the peer's close_notify
+        }
+        assertEquals("a closed engine must not wait for the garbage collector", 0,
+            nativeConnection(pair.client));
+        assertFalse("the close_notify is still to be sent", pair.client.isOutboundDone());
+        assertEquals(HandshakeStatus.NEED_WRAP, pair.client.getHandshakeStatus());
+        SSLEngineResult result = pair.wrap(pair.client, ByteBuffer.allocate(0));
+        assertTrue("the close_notify must still come out of wrap", result.bytesProduced() > 0);
+        assertEquals(Status.CLOSED, result.getStatus());
+        assertTrue(pair.client.isOutboundDone());
+        pair.deliver(pair.server);
+        assertTrue(pair.server.isInboundDone());
+
+        // A connection that failed during the handshake releases its connection as well; the
+        // fatal alert moves to Java memory and still reaches the peer.
+        SSLContext untrusting = TestPki.hitlsContext("TLS", null,
+            TestPki.trustManagers(TestPki.otherRoot().certificate));
+        EnginePair failing = EnginePair.tls(untrusting, serverContext(TestPki.server(TestPki.EC)));
+        SSLException failure = failing.handshakeExpectingFailure();
+        assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+        assertEquals("a failed engine must not wait for the garbage collector", 0,
+            nativeConnection(failing.client));
+        SSLException atServer = failing.deliverAlert(failing.client);
+        assertTrue("the alert must still reach the peer",
+            atServer.getMessage().contains("unknown_ca"));
+    }
+
+    @Test
+    public void halfClosedConnectionStillReceives() throws Exception {
+        // Our side closes first; the peer's data that was already on its way, and its
+        // close_notify answer, still arrive afterwards.
+        EnginePair pair = pair(null);
+        pair.handshake();
+        pair.client.closeOutbound();
+        pair.flush(pair.client); // our close_notify, waiting in the pipe to the server
+        byte[] data = random(1000, 1);
+        pair.wrap(pair.server, ByteBuffer.wrap(data)); // the server writes before it sees it
+        pair.deliver(pair.client); // its data still arrives on our open inbound side
+        assertArrayEquals(data, pair.clientReceived.toByteArray());
+        pair.deliver(pair.server); // now the server sees the close_notify and answers from the
+        pair.flush(pair.server);  // tail of a connection that was released right away
+        pair.deliver(pair.client);
+        assertTrue(pair.client.isInboundDone());
+        assertEquals(0, nativeConnection(pair.client));
+        assertEquals(0, nativeConnection(pair.server));
+    }
+
+    @Test
+    public void closeInboundWithoutThePeersCloseNotifyIsReported() throws Exception {
+        EnginePair pair = pair(null);
+        pair.handshake();
+        pair.client.closeOutbound();
+        pair.flush(pair.client);
+        pair.deliver(pair.server); // the server answers with its own close_notify
+        // The server's close_notify is left undelivered; closing the inbound side now is a
+        // truncation, which the engine must report instead of treating it as an orderly end.
+        try {
+            pair.client.closeInbound();
+            fail("closing inbound before the peer's close_notify");
+        } catch (SSLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("close_notify"));
+        }
+        assertTrue(pair.client.isInboundDone());
+        // Both engines are fully closed, so both connections are released even though the
+        // server's answer has not been picked up.
+        assertEquals(0, nativeConnection(pair.client));
+        assertEquals(0, nativeConnection(pair.server));
+    }
+
+    @Test
+    public void oversizedRecordIsRejectedInsteadOfStalling() throws Exception {
+        EnginePair pair = pair(null);
+        pair.handshake();
+        // A record body may claim at most 2^14 + 2048 bytes (RFC 5246 6.2.3). The largest
+        // legal claim only waits for the rest of the record...
+        ByteBuffer largest = ByteBuffer.allocate(5);
+        largest.put((byte) 23).put((byte) 3).put((byte) 3).putShort((short) (16384 + 2048));
+        largest.flip();
+        SSLEngineResult result = pair.server.unwrap(largest, ByteBuffer.allocate(1024));
+        assertEquals(Status.BUFFER_UNDERFLOW, result.getStatus());
+        // ... while one byte more is refused at once instead of stalling the caller in
+        // BUFFER_UNDERFLOW with a buffer that can never hold the record.
+        ByteBuffer oversized = ByteBuffer.allocate(5 + 16384 + 2049);
+        oversized.put((byte) 23).put((byte) 3).put((byte) 3).putShort((short) (16384 + 2049));
+        oversized.put(new byte[16384 + 2049]);
+        oversized.flip();
+        try {
+            pair.server.unwrap(oversized, ByteBuffer.allocate(1024));
+            fail("a record this long must be refused");
+        } catch (SSLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("too long"));
+        }
+    }
+
+    @Test
+    public void recordAtThePacketBufferLimitIsNotStalled() throws Exception {
+        // A record body may claim anything up to 2^14 + 2048 bytes, and an application that
+        // sizes its network buffer from getPacketBufferSize() can hold one. unwrap() must
+        // take the record in — here it is a fake one, so the stack reports a decryption
+        // error — instead of stalling on BUFFER_UNDERFLOW with a buffer that cannot grow.
+        EnginePair pair = pair(TLS13);
+        pair.handshake();
+        int body = 18000;
+        ByteBuffer net = ByteBuffer.allocate(pair.server.getSession().getPacketBufferSize());
+        net.put((byte) 23).put((byte) 3).put((byte) 3).putShort((short) body);
+        net.put(new byte[body]);
+        net.flip();
+        ByteBuffer app = ByteBuffer.allocate(pair.server.getSession().getApplicationBufferSize());
+        try {
+            SSLEngineResult result = pair.server.unwrap(net, app);
+            assertTrue("a record within the documented limit must not stall on BUFFER_UNDERFLOW",
+                result.getStatus() != Status.BUFFER_UNDERFLOW);
+        } catch (SSLException e) {
+            // expected: the fake record fails to decrypt, which is the point of reading it
+        }
+    }
+
+    @Test
+    public void cbcWrapReservesExactlyTheUpperBound() throws Exception {
+        String suite = "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256";
+        EnginePair pair = pair(TLS12);
+        pair.client.setEnabledCipherSuites(new String[] {suite});
+        pair.server.setEnabledCipherSuites(new String[] {suite});
+        pair.handshake();
+        // 96 bytes of plaintext with AES-128-CBC and SHA-256 take at most
+        // 5 (header) + 96 + 16 (explicit IV) + 32 (MAC) + 16 (padding at its worst) = 165 bytes.
+        // That much room is exactly what wrap() demands: one byte less is BUFFER_OVERFLOW.
+        // 96 + 32 bytes are already a whole number of blocks, so the padding is 16 bytes and
+        // the record really does reach the bound.
+        byte[] message = random(96, 1);
+        SSLEngineResult result = pair.client.wrap(ByteBuffer.wrap(message), ByteBuffer.allocate(164));
+        assertEquals(Status.BUFFER_OVERFLOW, result.getStatus());
+        assertEquals(0, result.bytesConsumed());
+        ByteBuffer net = ByteBuffer.allocate(165);
+        result = pair.client.wrap(ByteBuffer.wrap(message), net);
+        assertEquals(Status.OK, result.getStatus());
+        assertEquals(96, result.bytesConsumed());
+        assertEquals("the record must reach the bound exactly", 165, result.bytesProduced());
+        assertEquals(HandshakeStatus.NOT_HANDSHAKING, result.getHandshakeStatus());
+        net.flip();
+        // The receiver-side bound of a 165-byte CBC record: 165 - 5 (header) - 49 (explicit
+        // IV, MAC, one byte of padding at the least) = 111 bytes of plaintext it may carry.
+        ByteBuffer app = ByteBuffer.allocate(111);
+        result = pair.server.unwrap(net, app);
+        assertEquals(Status.OK, result.getStatus());
+        assertEquals(165, result.bytesConsumed());
+        assertEquals(96, result.bytesProduced());
+        app.flip();
+        byte[] received = new byte[96];
+        app.get(received);
+        assertArrayEquals(message, received);
     }
 }
