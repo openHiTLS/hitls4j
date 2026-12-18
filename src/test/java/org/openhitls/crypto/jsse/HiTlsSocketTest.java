@@ -21,21 +21,28 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketOption;
 import java.net.SocketTimeoutException;
+import java.net.StandardSocketOptions;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.io.File;
@@ -43,8 +50,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -302,6 +311,135 @@ public class HiTlsSocketTest extends BaseTest {
     }
 
     @Test(timeout = 60_000)
+    public void rejectedShutdownDoesNotAffectSubsequentConnection() throws Exception {
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null)) {
+            for (boolean input : new boolean[] {true, false}) {
+                try (Socket socket = clientContext().getSocketFactory().createSocket()) {
+                    if (input) {
+                        assertThrows(SocketException.class, socket::shutdownInput);
+                    } else {
+                        assertThrows(SocketException.class, socket::shutdownOutput);
+                    }
+                    socket.connect(new InetSocketAddress("localhost", server.port()), TIMEOUT);
+                    socket.setSoTimeout(TIMEOUT);
+                    assertEcho(socket, new byte[] {77});
+                }
+            }
+        }
+    }
+
+    @Test
+    public void layeredSocketForwardsGenericOptions() throws Exception {
+        try {
+            Socket.class.getMethod("supportedOptions");
+        } catch (NoSuchMethodException e) {
+            org.junit.Assume.assumeNoException(e);
+        }
+        SocketOption<Boolean> option = StandardSocketOptions.TCP_NODELAY;
+        class Transport extends Socket {
+            boolean value;
+
+            @Override
+            public boolean isConnected() {
+                return true;
+            }
+
+            public Set<SocketOption<?>> supportedOptions() {
+                return java.util.Collections.singleton(option);
+            }
+
+            public <T> Socket setOption(SocketOption<T> key, T setting) {
+                assertSame(option, key);
+                value = (Boolean) setting;
+                return this;
+            }
+
+            public <T> T getOption(SocketOption<T> key) {
+                assertSame(option, key);
+                return key.type().cast(value);
+            }
+        }
+        try (Transport plain = new Transport();
+             Socket socket = clientContext().getSocketFactory().createSocket(plain, "localhost", 443, false)) {
+            assertEquals(plain.supportedOptions(), Socket.class.getMethod("supportedOptions").invoke(socket));
+            assertSame(socket, Socket.class.getMethod("setOption", SocketOption.class, Object.class)
+                .invoke(socket, option, true));
+            assertTrue(plain.value);
+            plain.value = false;
+            assertEquals(false, Socket.class.getMethod("getOption", SocketOption.class).invoke(socket, option));
+
+            socket.close();
+            HiTlsSocket closed = (HiTlsSocket) socket;
+            assertThrows(SocketException.class, () -> closed.setOption(option, true));
+            assertThrows(SocketException.class, () -> closed.getOption(option));
+            assertFalse(plain.value);
+            assertEquals(plain.supportedOptions(), closed.supportedOptions());
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void layeredSocketLeavesBytesAfterCloseNotify() throws Exception {
+        class Transport extends Socket {
+            final PipedInputStream in = new PipedInputStream(65536);
+            final PipedOutputStream out = new PipedOutputStream();
+
+            @Override
+            public boolean isConnected() {
+                return true;
+            }
+
+            @Override
+            public InputStream getInputStream() {
+                return in;
+            }
+
+            @Override
+            public OutputStream getOutputStream() {
+                return out;
+            }
+
+            @Override
+            public void close() throws IOException {
+                in.close();
+                out.close();
+                super.close();
+            }
+        }
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            try (Transport left = new Transport(); Transport right = new Transport();
+                 SSLSocket client = (SSLSocket) clientContext().getSocketFactory()
+                     .createSocket(left, "localhost", 443, false);
+                 SSLSocket server = (SSLSocket) serverContext(TestPki.server(TestPki.EC)).getSocketFactory()
+                     .createSocket(right, null, false)) {
+                left.out.connect(right.in);
+                right.out.connect(left.in);
+                client.setEnabledProtocols(new String[] {protocol});
+                FutureTask<Void> handshake = new FutureTask<>(() -> {
+                    server.startHandshake();
+                    return null;
+                });
+                Thread thread = new Thread(handshake, "layered-server");
+                thread.setDaemon(true);
+                thread.start();
+                client.startHandshake();
+                handshake.get(TIMEOUT, TimeUnit.MILLISECONDS);
+
+                // Make the close_notify and the following protocol available in the same read.
+                server.close();
+                byte[] next = {1, 2, 3, 4};
+                right.out.write(next);
+                right.out.close();
+                assertEquals(-1, client.getInputStream().read());
+                client.close();
+                assertEquals(protocol, next.length, left.in.available());
+                byte[] actual = new byte[next.length];
+                new DataInputStream(left.in).readFully(actual);
+                assertArrayEquals(next, actual);
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
     public void layeredOverExistingSocket() throws Exception {
         try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null)) {
             Socket plain = new Socket(InetAddress.getLoopbackAddress(), server.port());
@@ -329,6 +467,13 @@ public class HiTlsSocketTest extends BaseTest {
             assertEcho(layered, random(100, 6));
             layered.close();
             assertFalse(kept.isClosed());
+            assertThrows(SocketException.class, () -> layered.setSoTimeout(1));
+            assertThrows(SocketException.class, layered::getSoTimeout);
+            assertEquals(TIMEOUT, kept.getSoTimeout());
+            assertThrows(SocketException.class, layered::shutdownInput);
+            assertThrows(SocketException.class, layered::shutdownOutput);
+            assertFalse(kept.isInputShutdown());
+            assertFalse(kept.isOutputShutdown());
             kept.close();
         }
     }
@@ -373,6 +518,41 @@ public class HiTlsSocketTest extends BaseTest {
     }
 
     // ---- authentication ----------------------------------------------------------------------
+
+    @Test(timeout = 60_000)
+    public void unsentClientCertificateIsNotReported() throws Exception {
+        assertUnsentClientCertificate(TestPki.EC, "ecdsa_secp256r1_sha256");
+        if (TestPki.hasMlDsa()) {
+            // The key manager selects ML-DSA, but the stack rejects this parameter set.
+            assertUnsentClientCertificate(TestPki.ML_DSA_44, "mldsa44");
+        }
+    }
+
+    private static void assertUnsentClientCertificate(String keyAlgorithm, String excluded) throws Exception {
+        ServerSetup optional = listener -> {
+            SSLParameters parameters = listener.getSSLParameters();
+            parameters.setProtocols(new String[] {TLS13});
+            parameters.setWantClientAuth(true);
+            parameters.setAlgorithmConstraints(new HiTlsEngineTest.RejectAlgorithms(excluded));
+            listener.setSSLParameters(parameters);
+        };
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.RSA)), optional);
+             SSLSocket socket = (SSLSocket) clientContext(TestPki.client(keyAlgorithm)).getSocketFactory()
+                 .createSocket("localhost", server.port())) {
+            socket.setSoTimeout(TIMEOUT);
+            BlockingQueue<HandshakeCompletedEvent> events = new LinkedBlockingQueue<>();
+            socket.addHandshakeCompletedListener(events::add);
+            assertEcho(socket, new byte[] {1});
+            SSLSession peer = server.awaitSession();
+            assertThrows(SSLPeerUnverifiedException.class, peer::getPeerCertificates);
+            assertNull(socket.getSession().getLocalCertificates());
+            assertNull(socket.getSession().getLocalPrincipal());
+            HandshakeCompletedEvent event = events.poll(TIMEOUT, TimeUnit.MILLISECONDS);
+            assertNotNull(event);
+            assertNull(event.getLocalCertificates());
+            assertNull(event.getLocalPrincipal());
+        }
+    }
 
     @Test(timeout = 60_000)
     public void clientAuthentication() throws Exception {
@@ -485,6 +665,131 @@ public class HiTlsSocketTest extends BaseTest {
     // ---- timeouts and close ------------------------------------------------------------------
 
     @Test(timeout = 60_000)
+    public void directCloseReachesTheTransport() throws Exception {
+        InetAddress local = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 1, local);
+             Socket client = clientContext().getSocketFactory().createSocket(local, listener.getLocalPort());
+             Socket peer = listener.accept()) {
+            peer.setSoTimeout(3000);
+            client.close();
+            client.close();
+            assertEquals(-1, peer.getInputStream().read());
+        }
+        try (ServerSocket listener = serverContext(TestPki.server(TestPki.EC)).getServerSocketFactory()
+                .createServerSocket(0, 1, local);
+             Socket peer = new Socket(local, listener.getLocalPort());
+             Socket accepted = listener.accept()) {
+            peer.setSoTimeout(3000);
+            accepted.close();
+            assertEquals(-1, peer.getInputStream().read());
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void failedHandshakeWriteNeverPublishesASession() throws Exception {
+        checkFailedHandshakeWrite(new IOException("handshake write"));
+        checkFailedHandshakeWrite(new SocketTimeoutException("handshake write"));
+    }
+
+    private void checkFailedHandshakeWrite(IOException failure) throws Exception {
+        SSLContext context = clientContext();
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null);
+             Socket plain = new Socket(InetAddress.getLoopbackAddress(), server.port()) {
+                 @Override
+                 public OutputStream getOutputStream() throws IOException {
+                     return new FilterOutputStream(super.getOutputStream()) {
+                         private int writes;
+
+                         @Override
+                         public void write(byte[] bytes, int off, int len) throws IOException {
+                             if (++writes == 2) {
+                                 throw failure;
+                             }
+                             out.write(bytes, off, len);
+                         }
+                     };
+                 }
+             };
+             SSLSocket socket = (SSLSocket) context.getSocketFactory()
+                 .createSocket(plain, "localhost", server.port(), true)) {
+            socket.setEnabledProtocols(new String[] {TLS13});
+            socket.setSoTimeout(TIMEOUT);
+            List<HandshakeCompletedEvent> events = new ArrayList<>();
+            socket.addHandshakeCompletedListener(events::add);
+            assertSame(failure, assertThrows(IOException.class, socket::startHandshake));
+            assertTrue(socket.isClosed());
+            assertFalse(context.getClientSessionContext().getIds().hasMoreElements());
+            assertFalse(socket.getSession().isValid());
+            assertEquals("SSL_NULL_WITH_NULL_NULL", socket.getSession().getCipherSuite());
+            assertThrows(IOException.class, socket::startHandshake);
+            assertTrue(events.isEmpty());
+            assertEquals(0, nativeConnection(socket));
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void failedShutdownInputPreservesBufferedAndFutureData() throws Exception {
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null);
+             Socket plain = new Socket(InetAddress.getLoopbackAddress(), server.port()) {
+                 @Override
+                 public void shutdownInput() throws IOException {
+                     throw new SocketException("shutdown failed");
+                 }
+             };
+             Socket socket = clientContext().getSocketFactory().createSocket(plain, "localhost", server.port(), true)) {
+            socket.setSoTimeout(TIMEOUT);
+            InputStream input = socket.getInputStream();
+            socket.getOutputStream().write(new byte[] {1, 2, 3});
+            assertEquals(1, input.read());
+            assertEquals(2, input.available());
+            assertThrows(SocketException.class, socket::shutdownInput);
+            assertFalse(socket.isInputShutdown());
+            assertEquals(2, input.available());
+            assertEquals(2, input.read());
+            assertEquals(3, socket.getInputStream().read());
+            assertEcho(socket, new byte[] {77});
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void shutdownInputWakesBlockedRead() throws Exception {
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch ready = new CountDownLatch(1);
+        try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null);
+             Socket plain = new Socket(InetAddress.getLoopbackAddress(), server.port()) {
+                 @Override
+                 public InputStream getInputStream() throws IOException {
+                     return new FilterInputStream(super.getInputStream()) {
+                         @Override
+                         public int read(byte[] bytes, int off, int len) throws IOException {
+                             if (ready.getCount() == 0) {
+                                 reading.countDown();
+                             }
+                             return super.read(bytes, off, len);
+                         }
+                     };
+                 }
+             };
+             SSLSocket socket = (SSLSocket) clientContext().getSocketFactory()
+                 .createSocket(plain, "localhost", server.port(), false)) {
+            socket.setSoTimeout(5000);
+            socket.startHandshake();
+            InputStream input = socket.getInputStream();
+            ready.countDown();
+            FutureTask<Integer> read = new FutureTask<>(() -> input.read());
+            Thread reader = new Thread(read, "blocked-reader");
+            reader.setDaemon(true);
+            reader.start();
+            assertTrue(reading.await(TIMEOUT, TimeUnit.MILLISECONDS));
+            socket.shutdownInput();
+            assertEquals(-1, read.get(TIMEOUT, TimeUnit.MILLISECONDS).intValue());
+            assertTrue(plain.isInputShutdown());
+            assertFalse(plain.isOutputShutdown());
+            assertThrows(SocketException.class, socket::getInputStream);
+        }
+    }
+
+    @Test(timeout = 60_000)
     public void readTimeoutLeavesTheConnectionUsable() throws Exception {
         try (EchoServer server = new EchoServer(serverContext(TestPki.server(TestPki.EC)), null)) {
             try (SSLSocket socket = (SSLSocket) clientContext().getSocketFactory()
@@ -569,10 +874,13 @@ public class HiTlsSocketTest extends BaseTest {
             socket.setSoTimeout(TIMEOUT);
             InputStream in = socket.getInputStream();
             OutputStream out = socket.getOutputStream();
-            assertEcho(socket, random(10, 11));
+            out.write(new byte[] {1, 2, 3});
+            assertEquals(1, in.read());
+            assertEquals(2, in.available());
             socket.close();
             socket.close();
             assertTrue(socket.isClosed());
+            assertEquals(0, in.available());
             try {
                 out.write(1);
                 fail("closed");
@@ -768,16 +1076,18 @@ public class HiTlsSocketTest extends BaseTest {
             SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
                 .createSocket(plain, "localhost", server.port(), true);
             socketRef.set(socket);
+            socket.setEnabledProtocols(new String[] {TLS13});
             socket.setSoTimeout(TIMEOUT);
-            try {
-                socket.startHandshake();
-            } catch (IOException e) {
-                // expected: closing the socket from within the trust manager aborts the handshake
-            }
+            List<HandshakeCompletedEvent> events = new ArrayList<>();
+            socket.addHandshakeCompletedListener(events::add);
+            assertThrows(IOException.class, socket::startHandshake);
             // The transport must be closed even though the engine rejected the close from within
             // its own callback; otherwise the file descriptor leaks to the garbage collector.
             assertTrue(plain.isClosed());
             socket.close();
+            assertEquals(0, nativeConnection(socket));
+            assertFalse(socket.getSession().isValid());
+            assertTrue(events.isEmpty());
         }
     }
 

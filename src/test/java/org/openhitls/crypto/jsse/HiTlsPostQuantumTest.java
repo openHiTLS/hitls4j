@@ -116,7 +116,9 @@ public class HiTlsPostQuantumTest extends BaseTest {
         pair.handshake();
         ExtendedSSLSession session = (ExtendedSSLSession) pair.client.getSession();
         List<String> local = Arrays.asList(session.getLocalSupportedSignatureAlgorithms());
-        List<String> remote = Arrays.asList(session.getPeerSupportedSignatureAlgorithms());
+        assertEquals(0, session.getPeerSupportedSignatureAlgorithms().length);
+        ExtendedSSLSession server = (ExtendedSSLSession) pair.server.getSession();
+        List<String> remote = Arrays.asList(server.getPeerSupportedSignatureAlgorithms());
         for (String parameterSet : PARAMETER_SETS) {
             assertTrue(parameterSet + " in " + local, local.contains(parameterSet));
             assertTrue(parameterSet + " in " + remote, remote.contains(parameterSet));

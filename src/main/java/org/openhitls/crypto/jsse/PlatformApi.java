@@ -21,7 +21,7 @@ import javax.net.ssl.SSLParameters;
 
 /**
  * Access to {@link SSLParameters} properties that were added after Java 8 (ALPN protocols, the
- * DTLS packet size and, with Java 20, the named groups). The project is compiled for Java 8, so
+ * DTLS settings and, with Java 20, the named groups). The project is compiled for Java 8, so
  * they are reached reflectively and silently unavailable on runtimes that lack them.
  */
 final class PlatformApi {
@@ -29,6 +29,8 @@ final class PlatformApi {
     private static final Method SET_APPLICATION_PROTOCOLS = find("setApplicationProtocols", String[].class);
     private static final Method GET_MAXIMUM_PACKET_SIZE = find("getMaximumPacketSize");
     private static final Method SET_MAXIMUM_PACKET_SIZE = find("setMaximumPacketSize", int.class);
+    private static final Method GET_RETRANSMISSIONS = find("getEnableRetransmissions");
+    private static final Method SET_RETRANSMISSIONS = find("setEnableRetransmissions", boolean.class);
     private static final Method GET_NAMED_GROUPS = find("getNamedGroups");
     private static final Method SET_NAMED_GROUPS = find("setNamedGroups", String[].class);
 
@@ -61,6 +63,14 @@ final class PlatformApi {
 
     static void setMaximumPacketSize(SSLParameters params, int size) {
         invoke(SET_MAXIMUM_PACKET_SIZE, params, size);
+    }
+
+    static boolean getEnableRetransmissions(SSLParameters params) {
+        return !Boolean.FALSE.equals(invoke(GET_RETRANSMISSIONS, params));
+    }
+
+    static void setEnableRetransmissions(SSLParameters params, boolean enabled) {
+        invoke(SET_RETRANSMISSIONS, params, enabled);
     }
 
     /**

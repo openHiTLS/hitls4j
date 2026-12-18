@@ -53,15 +53,20 @@ final class SSLParametersImpl implements Cloneable {
     boolean useCipherSuitesOrder = true;
     String[] applicationProtocols = NO_PROTOCOLS;
     int maximumPacketSize;
+    boolean enableRetransmissions = true;
     /** Key exchange groups by their standard names, the most preferred first. */
     String[] namedGroups;
 
     SSLParametersImpl(boolean dtls, String[] enabledProtocols, String[] enabledCipherSuites) {
         this.dtls = dtls;
         this.enabledProtocols = DisabledAlgorithms.withoutDisabled(enabledProtocols);
-        this.enabledCipherSuites = DisabledAlgorithms.withoutDisabled(enabledCipherSuites);
-        this.maximumPacketSize = dtls ? DEFAULT_MAXIMUM_PACKET_SIZE : 0;
+        this.enabledCipherSuites = DisabledAlgorithms.withoutDisabledSuites(enabledCipherSuites);
+        this.maximumPacketSize = defaultPacketSize();
         this.namedGroups = DisabledAlgorithms.withoutDisabled(HiTlsNamedGroup.defaultNames(dtls));
+    }
+
+    private int defaultPacketSize() {
+        return dtls ? DEFAULT_MAXIMUM_PACKET_SIZE : HiTlsSession.TLS_PACKET_BUFFER_SIZE;
     }
 
     @Override
@@ -86,7 +91,7 @@ final class SSLParametersImpl implements Cloneable {
     }
 
     void setEnabledCipherSuites(String[] suites) {
-        enabledCipherSuites = DisabledAlgorithms.withoutDisabled(HiTlsCipherSuite.validate(suites));
+        enabledCipherSuites = HiTlsCipherSuite.validate(suites);
     }
 
     void setNeedClientAuth(boolean need) {
@@ -125,8 +130,9 @@ final class SSLParametersImpl implements Cloneable {
         params.setSNIMatchers(sniMatchers);
         params.setUseCipherSuitesOrder(useCipherSuitesOrder);
         PlatformApi.setApplicationProtocols(params, applicationProtocols.clone());
+        PlatformApi.setMaximumPacketSize(params, maximumPacketSize);
         if (dtls) {
-            PlatformApi.setMaximumPacketSize(params, maximumPacketSize);
+            PlatformApi.setEnableRetransmissions(params, enableRetransmissions);
         }
         PlatformApi.setNamedGroups(params, namedGroups.clone());
         return params;
@@ -165,11 +171,11 @@ final class SSLParametersImpl implements Cloneable {
         if (alpn != null) {
             setApplicationProtocols(alpn);
         }
+        int packetSize = PlatformApi.getMaximumPacketSize(params);
+        maximumPacketSize = packetSize == 0 ? defaultPacketSize() : packetSize;
         if (dtls) {
-            int packetSize = PlatformApi.getMaximumPacketSize(params);
-            if (packetSize > 0) {
-                maximumPacketSize = Math.max(packetSize, MINIMUM_PACKET_SIZE);
-            }
+            enableRetransmissions = PlatformApi.getEnableRetransmissions(params);
+            maximumPacketSize = Math.max(maximumPacketSize, MINIMUM_PACKET_SIZE);
         }
         String[] groups = PlatformApi.getNamedGroups(params);
         if (groups != null) {
@@ -179,7 +185,9 @@ final class SSLParametersImpl implements Cloneable {
 
     /** Enables the groups of {@code groups} that are supported, in the given order. */
     void setNamedGroups(String[] groups) {
-        namedGroups = HiTlsNamedGroup.select(DisabledAlgorithms.withoutDisabled(groups), dtls);
+        // Normalized first: the names are compared with the security property in their
+        // standard spelling, so a name cannot slip past it behind whitespace (S-6).
+        namedGroups = DisabledAlgorithms.withoutDisabled(HiTlsNamedGroup.select(groups, dtls));
     }
 
     void setApplicationProtocols(String[] protocols) {

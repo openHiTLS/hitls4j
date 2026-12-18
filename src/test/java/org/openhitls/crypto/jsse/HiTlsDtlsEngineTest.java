@@ -421,6 +421,52 @@ public class HiTlsDtlsEngineTest extends BaseTest {
         }
     }
 
+    private static void disableRetransmissions(SSLEngine engine) {
+        assumeTrue(hasPacketSizeApi());
+        SSLParameters params = engine.getSSLParameters();
+        assertTrue(PlatformApi.getEnableRetransmissions(params));
+        PlatformApi.setEnableRetransmissions(params, false);
+        engine.setSSLParameters(params);
+        assertFalse(PlatformApi.getEnableRetransmissions(engine.getSSLParameters()));
+    }
+
+    @Test
+    public void disablingRetransmissionsStopsTheHandshakeTimer() throws Exception {
+        for (String protocol : new String[] {DTLS13, DTLS12}) {
+            EnginePair pair = pair(protocol);
+            disableRetransmissions(pair.client);
+            pair.client.beginHandshake();
+            pair.flush(pair.client);
+            assertEquals(HandshakeStatus.NEED_UNWRAP, pair.client.getHandshakeStatus());
+            Thread.sleep(1350);
+            assertEquals(protocol, 0, pair.wrap(pair.client, ByteBuffer.allocate(0)).bytesProduced());
+            pair.handshake();
+            assertRoundTrip(pair, 100);
+        }
+    }
+
+    @Test
+    public void disabledRetransmissionsDoNotRepeatCookieOrLastFlight() throws Exception {
+        EnginePair pair = pair(DTLS12);
+        disableRetransmissions(pair.server);
+        List<byte[]> packets = new ArrayList<>();
+        pair.toServer.captureTo(packets);
+        pair.client.beginHandshake();
+        pair.server.beginHandshake();
+        pair.flush(pair.client);
+        pair.unwrap(pair.server);
+        pair.flush(pair.server);
+        assertEquals(1, pair.toClient.datagramsSent());
+        pair.toServer.putFirst(packets.get(0));
+        pair.unwrap(pair.server);
+        assertEquals(HandshakeStatus.NEED_UNWRAP, pair.server.getHandshakeStatus());
+        pair.handshake();
+        pair.toServer.putFirst(packets.get(packets.size() - 1));
+        pair.unwrap(pair.server);
+        assertEquals(HandshakeStatus.NOT_HANDSHAKING, pair.server.getHandshakeStatus());
+        assertRoundTrip(pair, 100);
+    }
+
     @Test
     public void lostHandshakeDatagramsAreRetransmitted() throws Exception {
         for (String protocol : new String[] {DTLS13, DTLS12}) {

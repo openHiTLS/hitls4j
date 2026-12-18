@@ -24,9 +24,13 @@ import org.openhitls.crypto.jce.provider.NativeLoader;
 /**
  * JNI bindings for the openHiTLS TLS/DTLS protocol stack.
  *
- * <p>A "config" handle wraps a long-lived {@code HITLS_Config} that is shared by all
- * connections created from it (session cache, protocol family). A "conn" handle wraps one
- * {@code HITLS_Ctx} together with its in-memory transport: inbound records are handed to
+ * <p>Not part of the public API, although the class and its methods must be visible to the
+ * JSSE and JCE code of this provider, which lives in other packages. The signatures, the
+ * handles and the semantics of every method are free to change with this provider; nothing
+ * outside it should call them.</p>
+ *
+ * <p>A "config" handle wraps the {@code HITLS_Config} for one side of an SSLContext.
+ * A "conn" handle wraps one {@code HITLS_Ctx} and its in-memory transport. Inbound records are handed to
  * the native side for the duration of a call and outbound records are queued natively until
  * they are drained with {@link #connDrainOutbound}.</p>
  *
@@ -82,11 +86,6 @@ public final class TlsNative {
     /** {@link Callbacks#serverNameRequested} result: abort with unrecognized_name. */
     public static final int SNI_REJECT = 2;
 
-    /** Bit of {@link #connGetShutdownState}: close_notify has been sent. */
-    public static final int SHUTDOWN_SENT = 1;
-    /** Bit of {@link #connGetShutdownState}: close_notify or a fatal alert was received. */
-    public static final int SHUTDOWN_RECEIVED = 2;
-
     static {
         NativeLoader.load();
         initIDs();
@@ -120,9 +119,10 @@ public final class TlsNative {
          * every ClientHello, right after {@link #serverNameRequested} and before the protocol
          * version and the cipher suite have been negotiated.</p>
          *
+         * @param clientSchemes shared CertificateVerify scheme IDs in preference order, null on servers
          * @return {@code true} to continue the handshake, {@code false} to abort it
          */
-        boolean selectCertificate();
+        boolean selectCertificate(int[] clientSchemes);
 
         /**
          * Server side ALPN selection.
@@ -142,8 +142,17 @@ public final class TlsNative {
          */
         int serverNameRequested(byte[] hostName);
 
+        /** Peer's certificate signature schemes, falling back to its handshake schemes (RFC 8446, 4.2.3). */
+        void peerSignatureSchemes(byte[] schemes);
+
+        /** Records an issued ticket or checks an offer (lifetime -1) against the server cache. */
+        boolean sessionTicket(byte[] ticket, int lifetime);
+
+        /** Transfers one server session reference to the stack, or returns zero. */
+        long findSession(byte[] id);
+
         /**
-         * A resumable session became available on a client connection.
+         * A resumable session became available.
          *
          * @param session a session handle carrying one reference
          * @return {@code true} if the callee took ownership of the reference and will release
@@ -187,19 +196,15 @@ public final class TlsNative {
 
     public static native void configFree(long config);
 
-    public static native void configSetSessionCacheSize(long config, int size) throws SSLException;
-
     public static native void configSetSessionTimeout(long config, long seconds) throws SSLException;
-
-    public static native void configRemoveSession(long config, byte[] sessionId);
 
     // ---- connection setup ------------------------------------------------------------------
 
     /**
      * Creates a connection from a config. {@code dtls} must match the protocol family the
-     * config was created for.
+     * config was created for. A server that enables 1.3 needs its own ticket callback state.
      */
-    public static native long connNew(long config, boolean client, boolean dtls) throws SSLException;
+    public static native long connNew(long config, boolean client, boolean dtls, boolean enable13) throws SSLException;
 
     public static native void connFree(long conn);
 
@@ -219,6 +224,8 @@ public final class TlsNative {
      * @param groupList the list in the notation of {@code HITLS_SetGroupList}, in ASCII
      */
     public static native void connSetNamedGroups(long conn, byte[] groupList) throws SSLException;
+
+    public static native void connSetSignatureSchemes(long conn, String[] schemes) throws SSLException;
 
     public static native void connSetClientAuth(long conn, int mode) throws SSLException;
 
@@ -245,8 +252,13 @@ public final class TlsNative {
      */
     public static native byte[] connGetServerName(long conn);
 
+    public static native void connSetMaxSendFragment(long conn, int length) throws SSLException;
+
     /** Sets the largest datagram a DTLS connection may produce. */
     public static native void connSetMtu(long conn, int mtu) throws SSLException;
+
+    /** Disables DTLS handshake retransmissions before the first flight. */
+    public static native void connDisableRetransmissions(long conn) throws SSLException;
 
     /** Bytes identifying the peer; a DTLS server binds its HelloVerifyRequest cookie to them. */
     public static native void connSetPeerAddress(long conn, byte[] address);
@@ -296,15 +308,12 @@ public final class TlsNative {
      */
     public static native boolean connDtlsHandleTimeout(long conn, Callbacks callbacks) throws SSLException;
 
-    /**
-     * Returns the number of queued outbound bytes. For DTLS this is the size of the next
-     * datagram, or 0 if there is none.
-     */
+    /** Returns the size of the next TLS record or DTLS datagram, or 0 if there is none. */
     public static native int connPendingOutbound(long conn);
 
     /**
-     * Moves queued outbound data to the destination. A DTLS connection hands out exactly one
-     * datagram per call and returns -1 if the destination cannot hold it.
+     * Moves complete TLS records or one DTLS datagram to the destination.
+     * Returns -1 if the first record or datagram does not fit.
      */
     public static native int connDrainOutbound(long conn,
             ByteBuffer dstDirect, byte[] dstArray, int dstOff, int dstLen);
@@ -336,11 +345,11 @@ public final class TlsNative {
 
     public static native boolean connIsSessionReused(long conn);
 
-    public static native int connGetShutdownState(long conn);
-
     public static native int connGetMaxWriteSize(long conn);
 
     // ---- sessions --------------------------------------------------------------------------
+
+    public static native long sessionDup(long session);
 
     public static native void sessionFree(long session);
 

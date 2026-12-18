@@ -19,8 +19,13 @@ import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
+import java.security.AlgorithmConstraints;
+import java.security.CryptoPrimitive;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.cert.CertPathBuilderException;
 import java.security.cert.CertPathValidatorException;
@@ -31,12 +36,12 @@ import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateRevokedException;
 import java.security.cert.PKIXReason;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPublicKey;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -79,6 +84,7 @@ final class HiTlsEngine extends SSLEngine {
     /** Shortest record header of DTLS 1.3 (unified header without length). */
     private static final int DTLS13_MIN_HEADER_SIZE = 2;
     private static final int MAX_PLAINTEXT = HiTlsSession.APPLICATION_BUFFER_SIZE;
+    private static final int MIN_SEND_FRAGMENT = 512;
     /** RFC 5246 6.2.3: a TLSCiphertext fragment is at most 2^14 + 2048 bytes long. */
     private static final int MAX_TLS_RECORD_BODY = MAX_PLAINTEXT + 2048;
     /** Record expansion assumed while the cipher suite is unknown. */
@@ -89,12 +95,7 @@ final class HiTlsEngine extends SSLEngine {
 
     private static final SecureRandom SESSION_ID_RANDOM = new SecureRandom();
 
-    /**
-     * Key types asked for in turn; the first alias found per type is installed. A client hands the
-     * list to its key manager as an order of preference, so ML-DSA, which only (D)TLS 1.3 peers
-     * can verify, comes last.
-     */
-    private static final String[] KEY_TYPES = {"EC", "RSA", "RSASSA-PSS", "EdDSA", "Ed25519", "ML-DSA"};
+    private static final String[] SERVER_KEY_TYPES = {"EC", "RSA", "RSASSA-PSS", "EdDSA", "Ed25519", "ML-DSA"};
 
     /** A certificate chain that was handed to the stack. */
     private static final class Identity {
@@ -123,7 +124,7 @@ final class HiTlsEngine extends SSLEngine {
     /**
      * Records that were still queued when both directions closed: they are the peer's to
      * receive, so they are kept in Java memory while the native connection is released
-     * early. TLS holds what is left as one stream, DTLS one datagram per element.
+     * early. Each element holds one TLS record or DTLS datagram.
      */
     private final ArrayDeque<byte[]> closeTail = new ArrayDeque<>();
     private boolean modeSet;
@@ -134,12 +135,14 @@ final class HiTlsEngine extends SSLEngine {
     private boolean outboundClosed;
     private boolean closeNotifyReceived;
     private boolean inNativeCall;
+    private AlgorithmConstraints constraints;
     private boolean version13;
     private HiTlsCipherSuite negotiatedSuite;
     private HiTlsSession handshakeSession;
     private HiTlsSession session;
     private HiTlsSession nullSession;
     private HiTlsSession resumedFrom;
+    private boolean sessionReused;
     private String peerKey;
     private List<SNIServerName> clientServerNames;
     private Throwable callbackFailure;
@@ -187,6 +190,25 @@ final class HiTlsEngine extends SSLEngine {
         }
     }
 
+    /** Socket handshakes commit only after the final flight reaches the transport. */
+    void finishSocketHandshake() throws SSLException {
+        synchronized (lock) {
+            if (!handshakeDone || session == null || inboundClosed || outboundClosed) {
+                throw new SSLHandshakeException("The handshake did not complete");
+            }
+            publishSession();
+        }
+    }
+
+    void abortSocketHandshake(Throwable failure) {
+        synchronized (lock) {
+            HiTlsSession pending = session != null ? session : handshakeSession;
+            session = null;
+            handshakeDone = false;
+            terminate(failure, pending);
+        }
+    }
+
     /** Makes trust and key managers see the socket instead of this engine. */
     void setSocket(HiTlsSocket socket) {
         synchronized (lock) {
@@ -212,7 +234,7 @@ final class HiTlsEngine extends SSLEngine {
     @Override
     public String[] getSupportedCipherSuites() {
         // A disabled suite drops out of the supported list, as in SunJSSE; a disabled protocol or named group does not.
-        return DisabledAlgorithms.withoutDisabled(HiTlsCipherSuite.supportedNames());
+        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames());
     }
 
     @Override
@@ -335,7 +357,7 @@ final class HiTlsEngine extends SSLEngine {
 
     public String getHandshakeApplicationProtocol() {
         synchronized (lock) {
-            return handshakeStarted && !handshakeDone ? applicationProtocol : null;
+            return handshakeSession != null ? applicationProtocol : null;
         }
     }
 
@@ -465,7 +487,14 @@ final class HiTlsEngine extends SSLEngine {
     private void beginHandshakeLocked() throws SSLException {
         handshakeStarted = true;
         try {
-            createConnection();
+            constraints = params.algorithmConstraints;
+            // Constraint callbacks can call back into this engine, just like native upcalls.
+            inNativeCall = true;
+            try {
+                createConnection();
+            } finally {
+                inNativeCall = false;
+            }
             // Lets a client queue its ClientHello; a server just reports that it needs input.
             if (TlsNative.status(nativeHandshake(null, 0)) == TlsNative.STATUS_OK) {
                 handshakeCompleted();
@@ -475,34 +504,36 @@ final class HiTlsEngine extends SSLEngine {
         }
     }
 
-    private void createConnection() throws SSLException {
-        boolean client = params.clientMode;
-        HiTlsSessionContext sessions = client ? context.clientSessionContext : context.serverSessionContext;
-        conn = TlsNative.connNew(sessions.nativeConfig(), client, dtls);
-        connRef = NativeCleanup.register(this, conn, TlsNative::connFree);
-        handshakeSession = new HiTlsSession(sessions, getPeerHost(), getPeerPort(), dtls);
+    private boolean permits(String name) {
+        return constraints == null || constraints.permits(Collections.singleton(CryptoPrimitive.KEY_AGREEMENT),
+            name, null);
+    }
 
+    private void createConnection() throws SSLException {
         String protocol13 = dtls ? HiTlsProtocol.DTLS13 : HiTlsProtocol.TLS13;
         String protocol12 = dtls ? HiTlsProtocol.DTLS12 : HiTlsProtocol.TLS12;
-        String[] activeGroups = params.namedGroups;
+        String[] activeGroups = HiTlsNamedGroup.permitted(params.namedGroups, dtls, constraints);
         byte[] groups = HiTlsNamedGroup.encode(activeGroups, dtls);
         if (groups == null) {
             throw new SSLHandshakeException("No supported named group is enabled (SSLParameters.setNamedGroups,"
-                + " system property " + HiTlsNamedGroup.PROPERTY + ", jdk.tls.disabledAlgorithms)");
+                + " system property " + HiTlsNamedGroup.PROPERTY + ", jdk.tls.disabledAlgorithms,"
+                + " AlgorithmConstraints)");
         }
         // (D)TLS 1.3 cannot do without a key exchange group, and neither can the ECDHE cipher
         // suites of (D)TLS 1.2. openHiTLS does not build a ClientHello that offers either without one.
-        boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13)
+        boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13) && permits(protocol13)
             && HiTlsNamedGroup.anyFor13(activeGroups, dtls);
-        boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12);
+        boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12) && permits(protocol12);
         boolean curves12 = HiTlsNamedGroup.anyFor12(activeGroups, dtls);
         boolean suites13 = false;
         boolean suites12 = false;
+        int maxOverhead = 0;
         int[] ids = new int[params.enabledCipherSuites.length];
         int count = 0;
         for (String name : params.enabledCipherSuites) {
             HiTlsCipherSuite suite = HiTlsCipherSuite.forName(name);
-            if (suite == null || !(suite.tls13 ? enabled13 : enabled12) || (suite.ecdhe && !curves12)) {
+            if (suite == null || !(suite.tls13 ? enabled13 : enabled12) || (suite.ecdhe && !curves12)
+                    || !permits(suite.name)) {
                 continue;
             }
             if (suite.tls13) {
@@ -510,25 +541,47 @@ final class HiTlsEngine extends SSLEngine {
             } else {
                 suites12 = true;
             }
+            maxOverhead = Math.max(maxOverhead, suite.maxOverhead);
             ids[count++] = suite.id;
         }
         if (count == 0) {
-            throw new SSLHandshakeException(
-                "No appropriate protocol (protocol is disabled, or cipher suites or named groups are inappropriate)");
+            throw new SSLHandshakeException("No appropriate protocol (every enabled cipher suite is"
+                + " ruled out by the enabled protocols, named groups, jdk.tls.disabledAlgorithms"
+                + " or AlgorithmConstraints)");
         }
+        HiTlsSignatureScheme.Selection schemes = DisabledAlgorithms.currentParsed().signatureSchemes(constraints);
+        boolean client = params.clientMode;
+        HiTlsSessionContext sessions = client ? context.clientSessionContext : context.serverSessionContext;
+        conn = TlsNative.connNew(sessions.nativeConfig(), client, dtls, suites13);
+        // The cleanup thread frees under the engine's lock, so a handle is never released
+        // while a native call that uses it is running (R-9).
+        connRef = NativeCleanup.register(this, conn, TlsNative::connFree, lock);
+        handshakeSession = new HiTlsSession(sessions, getPeerHost(), getPeerPort(), dtls);
+        handshakeSession.setSignatureSchemes(schemes);
         int version13Id = dtls ? TlsNative.VERSION_DTLS13 : TlsNative.VERSION_TLS13;
         int version12Id = dtls ? TlsNative.VERSION_DTLS12 : TlsNative.VERSION_TLS12;
         TlsNative.connSetVersions(conn, suites12 ? version12Id : version13Id, suites13 ? version13Id : version12Id);
         TlsNative.connSetCipherSuites(conn, Arrays.copyOf(ids, count), !suites13);
         TlsNative.connSetNamedGroups(conn, groups);
+        String[] handshakeSchemes = schemes.handshakeSchemes();
+        if (handshakeSchemes != null) {
+            TlsNative.connSetSignatureSchemes(conn, handshakeSchemes);
+        }
 
         if (dtls) {
-            int packetSize = Math.min(Math.max(params.maximumPacketSize, SSLParametersImpl.MINIMUM_PACKET_SIZE),
-                MAX_DATAGRAM_SIZE);
-            TlsNative.connSetMtu(conn, packetSize);
+            TlsNative.connSetMtu(conn, Math.min(params.maximumPacketSize, MAX_DATAGRAM_SIZE));
+            if (!params.enableRetransmissions) {
+                TlsNative.connDisableRetransmissions(conn);
+            }
             if (getPeerHost() != null) {
                 TlsNative.connSetPeerAddress(conn,
                     (getPeerHost() + ':' + getPeerPort()).getBytes(StandardCharsets.UTF_8));
+            }
+        } else {
+            // Handshake records are fragmented before the cipher suite is known.
+            int fragment = params.maximumPacketSize - TLS_HEADER_SIZE - maxOverhead;
+            if (fragment < MAX_PLAINTEXT) {
+                TlsNative.connSetMaxSendFragment(conn, Math.max(MIN_SEND_FRAGMENT, fragment));
             }
         }
 
@@ -545,9 +598,9 @@ final class HiTlsEngine extends SSLEngine {
         String sniHostName = hostNameOf(clientServerNames);
         peerKey = HiTlsSessionContext.peerKey(getPeerHost(), getPeerPort());
         // Comes before the server name is set: the offer looks at the name kept in the session.
-        resumedFrom = sessions.offerResumable(conn, peerKey, params, sniHostName, !suites13);
+        resumedFrom = sessions.offerResumable(conn, peerKey, params, sniHostName, !suites13, handshakeSession);
         if (resumedFrom != null && !contains(ids, count, HiTlsCipherSuite.forName(resumedFrom.getCipherSuite()))) {
-            // The named groups rule out the version or the cipher suite of the cached session.
+            // The cached suite or its protocol was excluded from this connection.
             TlsNative.connSetSession(conn, 0);
             resumedFrom = null;
         }
@@ -608,11 +661,11 @@ final class HiTlsEngine extends SSLEngine {
         HiTlsSession established = handshakeSession;
         established.setNegotiated(HiTlsProtocol.name(version),
             negotiatedSuite != null ? negotiatedSuite.name : HiTlsCipherSuite.NULL_SUITE);
-        boolean reused = TlsNative.connIsSessionReused(conn);
+        sessionReused = TlsNative.connIsSessionReused(conn);
         byte[] id = TlsNative.connGetSessionId(conn);
         if (id == null || id.length == 0) {
             // Sessions carried by tickets have no identifier on the wire; JSSE still wants one.
-            if (reused && resumedFrom != null) {
+            if (sessionReused && resumedFrom != null) {
                 id = resumedFrom.getId();
             } else {
                 id = new byte[32];
@@ -631,14 +684,26 @@ final class HiTlsEngine extends SSLEngine {
                 }
             }
         }
-        Identity local = localIdentity();
-        if (local != null) {
-            established.setLocalCertificates(local.chain);
+        if (!sessionReused) {
+            Identity local = localIdentity();
+            established.setLocalCertificates(local == null ? null : local.chain);
         }
-        if (reused && resumedFrom != null) {
+        if (sessionReused && resumedFrom != null) {
             established.inheritFrom(resumedFrom);
         }
-        if (!reused && !params.enableSessionCreation) {
+        if (sessionReused && constraints != null) {
+            inNativeCall = true;
+            try {
+                established.checkConstraints(constraints, context.trustManager.getAcceptedIssuers());
+            } catch (CertificateException e) {
+                SSLHandshakeException failure = new SSLHandshakeException(e.getMessage());
+                failure.initCause(e);
+                throw failure;
+            } finally {
+                inNativeCall = false;
+            }
+        }
+        if (!sessionReused && !params.enableSessionCreation) {
             throw new SSLHandshakeException("Session creation is disabled and no session could be resumed");
         }
         if (!params.clientMode && params.needClientAuth && !established.hasPeerCertificates()) {
@@ -650,10 +715,16 @@ final class HiTlsEngine extends SSLEngine {
             byte[] alpn = TlsNative.connGetAlpnSelected(conn);
             applicationProtocol = alpn == null ? "" : new String(alpn, StandardCharsets.ISO_8859_1);
         }
-        established.setValid();
         session = established;
         handshakeSession = null;
-        (params.clientMode ? context.clientSessionContext : context.serverSessionContext).register(established);
+        if (socket == null) {
+            publishSession();
+        }
+    }
+
+    private void publishSession() {
+        HiTlsSessionContext sessions = params.clientMode ? context.clientSessionContext : context.serverSessionContext;
+        sessions.register(session, sessionReused);
     }
 
     /** Works out which of the installed chains the stack ended up using. */
@@ -661,7 +732,8 @@ final class HiTlsEngine extends SSLEngine {
         if (identities.isEmpty()) {
             return null;
         }
-        if (identities.size() == 1) {
+        // A client may send an empty Certificate even after installing an alias.
+        if (!params.clientMode && identities.size() == 1) {
             return identities.get(0);
         }
         byte[] leaf = TlsNative.connGetLocalCertificate(conn);
@@ -797,7 +869,7 @@ final class HiTlsEngine extends SSLEngine {
         int index = offset;
         int end = offset + length;
         int status = TlsNative.STATUS_WANT_READ;
-        int rounds = 0;
+        int stalled = 0;
         do {
             while (index < end && !dsts[index].hasRemaining()) {
                 index++;
@@ -817,14 +889,12 @@ final class HiTlsEngine extends SSLEngine {
             int read = TlsNative.produced(result);
             Buffers.advance(dst, read);
             produced += read;
+            stalled = read == 0 ? stalled + 1 : 0;
             status = TlsNative.status(result);
-        } while (status != TlsNative.STATUS_CLOSED && hasBufferedInbound() && ++rounds < MAX_NATIVE_ROUNDS);
+        } while (status != TlsNative.STATUS_CLOSED && hasBufferedInbound() && stalled < MAX_NATIVE_ROUNDS);
 
         if (status == TlsNative.STATUS_CLOSED) {
             peerClosed();
-        }
-        if (session != null && produced > 0) {
-            session.touch();
         }
         return new SSLEngineResult(inboundClosed ? Status.CLOSED : Status.OK, statusAfterOperation(),
             totalConsumed, produced);
@@ -839,8 +909,14 @@ final class HiTlsEngine extends SSLEngine {
         if (dtls) {
             return available;
         }
-        if (available < TLS_HEADER_SIZE) {
-            return 0;
+        int recordLength = tlsRecordLength(src);
+        return available >= recordLength ? recordLength : 0;
+    }
+
+    /** Returns the header size until the header is complete, then the full record size. */
+    static int tlsRecordLength(ByteBuffer src) throws SSLException {
+        if (src.remaining() < TLS_HEADER_SIZE) {
+            return TLS_HEADER_SIZE;
         }
         int position = src.position();
         int type = src.get(position) & 0xff;
@@ -852,8 +928,7 @@ final class HiTlsEngine extends SSLEngine {
         if (bodyLength > MAX_TLS_RECORD_BODY) {
             throw new SSLException("TLS record is too long: " + bodyLength);
         }
-        int recordLength = TLS_HEADER_SIZE + bodyLength;
-        return available >= recordLength ? recordLength : 0;
+        return TLS_HEADER_SIZE + bodyLength;
     }
 
     /** Upper bound of the plaintext carried by input of the given length; at least 1. */
@@ -902,7 +977,7 @@ final class HiTlsEngine extends SSLEngine {
         synchronized (lock) {
             requireUsable();
             if (!handshakeStarted) {
-                if (outboundClosed) {
+                if (inboundClosed || outboundClosed) {
                     return new SSLEngineResult(Status.CLOSED, HandshakeStatus.NOT_HANDSHAKING, 0, 0);
                 }
                 beginHandshakeLocked();
@@ -927,7 +1002,8 @@ final class HiTlsEngine extends SSLEngine {
         }
         if (!handshakeDone) {
             // Nothing to send: the peer has to move, unless a DTLS flight is due for retransmission.
-            if (dtls && nativeDtlsTimeout() && pendingOutbound() > 0) {
+            if (dtls && params.enableRetransmissions && !inboundClosed && nativeDtlsTimeout()
+                    && pendingOutbound() > 0) {
                 return flushOutbound(dst, 0);
             }
             return new SSLEngineResult(Status.OK, statusAfterOperation(), 0, 0);
@@ -941,9 +1017,12 @@ final class HiTlsEngine extends SSLEngine {
         if (limit <= 0 || limit > MAX_PLAINTEXT) {
             limit = MAX_PLAINTEXT;
         }
-        int chunk = Math.min(available, limit);
         int expansion = (dtls ? DTLS_HEADER_SIZE : TLS_HEADER_SIZE)
             + (negotiatedSuite != null ? negotiatedSuite.maxOverhead : UNKNOWN_SUITE_OVERHEAD);
+        if (!dtls) {
+            limit = Math.min(limit, Math.max(1, params.maximumPacketSize - expansion));
+        }
+        int chunk = Math.min(available, limit);
         if (dst.remaining() < chunk + expansion) {
             return new SSLEngineResult(Status.BUFFER_OVERFLOW, getHandshakeStatus(), 0, 0);
         }
@@ -981,9 +1060,6 @@ final class HiTlsEngine extends SSLEngine {
         if (status == TlsNative.STATUS_CLOSED) {
             outboundClosed = true;
         }
-        if (session != null && consumed > 0) {
-            session.touch();
-        }
         if (pendingOutbound() == 0) {
             return new SSLEngineResult(isOutboundDone() ? Status.CLOSED : Status.OK, statusAfterOperation(),
                 consumed, 0);
@@ -991,7 +1067,7 @@ final class HiTlsEngine extends SSLEngine {
         return flushOutbound(dst, consumed);
     }
 
-    /** Moves queued records to {@code dst}: as much as fits for TLS, one datagram for DTLS. */
+    /** Moves complete TLS records or one DTLS datagram to {@code dst}. */
     private SSLEngineResult flushOutbound(ByteBuffer dst, int consumed) {
         if (!closeTail.isEmpty()) {
             // The native connection is already gone; what it had queued is in Java now.
@@ -1005,7 +1081,6 @@ final class HiTlsEngine extends SSLEngine {
                 dst.remaining());
         }
         if (produced <= 0) {
-            // TLS: no room at all. DTLS: the datagram does not fit.
             return new SSLEngineResult(consumed == 0 ? Status.BUFFER_OVERFLOW : Status.OK,
                 HandshakeStatus.NEED_WRAP, consumed, 0);
         }
@@ -1018,27 +1093,18 @@ final class HiTlsEngine extends SSLEngine {
         return new SSLEngineResult(done ? Status.CLOSED : Status.OK, handshakeStatus, consumed, produced);
     }
 
-    /**
-     * Moves the records kept in Java to {@code dst}. The rules are those of
-     * {@link #flushOutbound}: as much of the stream as fits for TLS, a whole datagram for
-     * DTLS.
-     */
+    /** Moves one queued record or datagram after the native connection has been released. */
     private SSLEngineResult flushCloseTail(ByteBuffer dst, int consumed) {
         byte[] head = closeTail.peekFirst();
-        if (dst.remaining() == 0 || (dtls && dst.remaining() < head.length)) {
-            // TLS: no room at all. DTLS: the datagram does not fit.
+        if (dst.remaining() < head.length) {
             return new SSLEngineResult(consumed == 0 ? Status.BUFFER_OVERFLOW : Status.OK,
                 HandshakeStatus.NEED_WRAP, consumed, 0);
         }
-        int produced = Math.min(head.length, dst.remaining());
-        dst.put(head, 0, produced);
+        dst.put(head);
         closeTail.pollFirst();
-        if (produced < head.length) {
-            closeTail.addFirst(Arrays.copyOfRange(head, produced, head.length));
-        }
         boolean done = closeTail.isEmpty();
         return new SSLEngineResult(done ? Status.CLOSED : Status.OK,
-            done ? statusAfterOperation() : HandshakeStatus.NEED_WRAP, consumed, produced);
+            done ? statusAfterOperation() : HandshakeStatus.NEED_WRAP, consumed, head.length);
     }
 
     // ---- close -------------------------------------------------------------------------------
@@ -1088,19 +1154,30 @@ final class HiTlsEngine extends SSLEngine {
 
     /** Moves the engine to its terminal state after a fatal error and returns what to throw. */
     private SSLException fail(Throwable error) {
+        SSLException failure = connectionFailure(error);
+        HiTlsSession invalid = session != null ? session : resumedFrom;
+        terminate(failure, invalid);
+        return failure;
+    }
+
+    private void terminate(Throwable failure, HiTlsSession invalid) {
         inboundClosed = true;
         outboundClosed = true;
-        handshakeSession = null;
-        // A connection that broke must not be the source of later resumptions.
-        if (session != null) {
-            session.invalidate();
-        } else if (resumedFrom != null) {
-            resumedFrom.invalidate();
+        try {
+            if (invalid != null) {
+                invalid.invalidate();
+            }
+        } catch (RuntimeException cleanup) {
+            failure.addSuppressed(cleanup);
+        } finally {
+            // A queued fatal alert stays available to wrap() after release.
+            releaseIfDone();
         }
+    }
+
+    private SSLException connectionFailure(Throwable error) {
         Throwable cause = callbackFailure;
         callbackFailure = null;
-        // A fatal alert may be queued; it stays available to wrap() until it has been drained.
-        releaseIfDone();
         if (cause != null && cause != error) {
             String message = cause.getMessage() != null ? cause.getMessage() : cause.toString();
             SSLException wrapped = handshakeDone ? new SSLException(message) : new SSLHandshakeException(message);
@@ -1119,15 +1196,23 @@ final class HiTlsEngine extends SSLEngine {
     }
 
     private void releaseIfDone() {
+        if (inboundClosed) {
+            HiTlsSession pending = handshakeSession != null ? handshakeSession : session;
+            handshakeSession = null;
+            if (pending != null && !pending.isEstablished()) {
+                HiTlsSessionContext sessions = params.clientMode
+                    ? context.clientSessionContext : context.serverSessionContext;
+                sessions.discardPending(pending);
+            }
+        }
         if (conn == 0 || inNativeCall || !inboundClosed || !outboundClosed) {
             return;
         }
         // Whatever is still queued is the peer's to receive: our close_notify, or the fatal
         // alert of a connection that failed. It is moved to Java memory here, so that the
         // native connection is released now — not when the engine is collected — and wrap()
-        // serves the rest from there. DTLS keeps datagrams apart: wrap() emits one at a time.
-        while (pendingOutbound() > 0) {
-            int length = pendingOutbound();
+        // serves the rest from there.
+        for (int length = pendingOutbound(); length > 0; length = pendingOutbound()) {
             byte[] record = new byte[length];
             int taken = TlsNative.connDrainOutbound(conn, null, record, 0, length);
             if (taken <= 0) {
@@ -1299,6 +1384,9 @@ final class HiTlsEngine extends SSLEngine {
             } else {
                 extended.checkClientTrusted(chain, authType, this);
             }
+            if (constraints != null) {
+                DisabledAlgorithms.checkConstraints(chain, trustManager.getAcceptedIssuers(), constraints);
+            }
             return;
         }
         if (client) {
@@ -1309,7 +1397,12 @@ final class HiTlsEngine extends SSLEngine {
         // A plain trust manager only verifies the chain; SunJSSE also applies the algorithm
         // constraints here, so the disabled algorithms and the configured AlgorithmConstraints
         // still hold for a chain a plain X509TrustManager would accept.
-        DisabledAlgorithms.checkChain(chain, params.algorithmConstraints);
+        X509Certificate[] anchors = trustManager.getAcceptedIssuers();
+        DisabledAlgorithms.checkChain(chain, anchors, constraints);
+        HiTlsSession current = handshakeSession != null ? handshakeSession : session;
+        if (current != null) {
+            current.checkPeerSignatures(chain, anchors);
+        }
         if (identification != null && !identification.isEmpty()) {
             String sniHostName = client ? hostNameOf(clientServerNames) : null;
             if (sniHostName != null) {
@@ -1366,19 +1459,50 @@ final class HiTlsEngine extends SSLEngine {
         return keyManager.chooseServerAlias(keyType, null, socket);
     }
 
-    private String chooseClientAlias(X509KeyManager keyManager, Principal[] issuers) {
+    private String chooseClientAlias(X509KeyManager keyManager, String[] types, Principal[] issuers) {
         if (keyManager instanceof X509ExtendedKeyManager && socket == null) {
-            return ((X509ExtendedKeyManager) keyManager).chooseEngineClientAlias(KEY_TYPES.clone(), issuers, this);
+            return ((X509ExtendedKeyManager) keyManager).chooseEngineClientAlias(types, issuers, this);
         }
-        return keyManager.chooseClientAlias(KEY_TYPES.clone(), issuers, socket);
+        return keyManager.chooseClientAlias(types, issuers, socket);
     }
 
-    /** Hands the chain and key of an alias to the stack. Returns false if the alias is unusable. */
-    private boolean installIdentity(X509KeyManager keyManager, String alias) throws SSLException {
-        X509Certificate[] chain = keyManager.getCertificateChain(alias);
+    private void installClientIdentity(X509KeyManager keyManager, int[] schemes, Principal[] issuers)
+            throws SSLException {
+        Set<String> types = HiTlsSignatureScheme.clientKeyTypes(schemes);
+        while (!types.isEmpty()) {
+            String alias = chooseClientAlias(keyManager, types.toArray(new String[0]),
+                issuers == null ? null : issuers.clone());
+            if (alias == null) {
+                return;
+            }
+            X509Certificate[] chain = keyManager.getCertificateChain(alias);
+            if (chain == null || chain.length == 0) {
+                return;
+            }
+            // Only (D)TLS 1.3 binds an ECDSA signature scheme to a particular curve.
+            PublicKey key = chain[0].getPublicKey();
+            if (HiTlsProtocol.is13(handshakeSession.getProtocol()) && key instanceof ECPublicKey
+                    && !HiTlsSignatureScheme.supportsClientCurve(schemes, (ECPublicKey) key)) {
+                if (!types.remove("EC")) {
+                    return;
+                }
+                continue;
+            }
+            installIdentity(keyManager, alias, chain);
+            return;
+        }
+    }
+
+    /** Hands the chain and key of an alias to the stack. */
+    private void installIdentity(X509KeyManager keyManager, String alias, X509Certificate[] chain) throws SSLException {
+        try {
+            DisabledAlgorithms.checkConstraints(chain, null, constraints);
+        } catch (CertificateException e) {
+            throw new SSLException("Certificate chain of alias '" + alias + "' is restricted", e);
+        }
         PrivateKey key = keyManager.getPrivateKey(alias);
         if (chain == null || chain.length == 0 || key == null) {
-            return false;
+            return;
         }
         byte[] encodedKey = key.getEncoded();
         if (encodedKey == null || !"PKCS#8".equalsIgnoreCase(key.getFormat())) {
@@ -1392,7 +1516,6 @@ final class HiTlsEngine extends SSLEngine {
             }
             TlsNative.connSetCertificate(conn, encodedChain, encodedKey);
             identities.add(new Identity(chain.clone(), encodedChain[0]));
-            return true;
         } catch (CertificateException e) {
             throw new SSLException("Cannot encode the certificate chain of alias '" + alias + "'", e);
         } finally {
@@ -1434,7 +1557,7 @@ final class HiTlsEngine extends SSLEngine {
          * once it holds a certificate.
          */
         @Override
-        public boolean selectCertificate() {
+        public boolean selectCertificate(int[] clientSchemes) {
             try {
                 refreshHandshakeSession();
                 X509KeyManager keyManager = context.keyManager;
@@ -1445,14 +1568,11 @@ final class HiTlsEngine extends SSLEngine {
                 TlsNative.connClearCertificates(conn);
                 identities.clear();
                 if (params.clientMode) {
-                    String alias = chooseClientAlias(keyManager, peerCertificateAuthorities());
-                    if (alias != null) {
-                        installIdentity(keyManager, alias);
-                    }
+                    installClientIdentity(keyManager, clientSchemes, peerCertificateAuthorities());
                     return true;
                 }
                 Set<String> aliases = new LinkedHashSet<>();
-                for (String keyType : KEY_TYPES) {
+                for (String keyType : SERVER_KEY_TYPES) {
                     String alias = chooseServerAlias(keyManager, keyType);
                     if (alias != null) {
                         aliases.add(alias);
@@ -1461,7 +1581,7 @@ final class HiTlsEngine extends SSLEngine {
                 SSLException unusable = null;
                 for (String alias : aliases) {
                     try {
-                        installIdentity(keyManager, alias);
+                        installIdentity(keyManager, alias, keyManager.getCertificateChain(alias));
                     } catch (SSLException e) {
                         // Another alias may still do; remember why this one was skipped.
                         unusable = e;
@@ -1551,7 +1671,9 @@ final class HiTlsEngine extends SSLEngine {
             try {
                 SNIHostName name = null;
                 try {
-                    name = new SNIHostName(new String(hostName, StandardCharsets.US_ASCII));
+                    // From the wire bytes, not from a decoded string: the raw form carries no
+                    // replacement characters, and an illegal name is rejected just the same.
+                    name = new SNIHostName(hostName.clone());
                 } catch (IllegalArgumentException e) {
                     // not a legal host name
                 }
@@ -1579,17 +1701,50 @@ final class HiTlsEngine extends SSLEngine {
         }
 
         @Override
+        public void peerSignatureSchemes(byte[] schemes) {
+            if (handshakeSession != null) {
+                handshakeSession.setPeerSignatureAlgorithms(schemes);
+            }
+        }
+
+        @Override
+        public boolean sessionTicket(byte[] ticket, int lifetime) {
+            if (handshakeSession == null) {
+                return false;
+            }
+            try {
+                ByteBuffer id = ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(ticket));
+                if (lifetime >= 0) {
+                    handshakeSession.addTicket(id, lifetime);
+                    return true;
+                }
+                X509Certificate[] chain = context.serverSessionContext.ticketIdentity(id);
+                handshakeSession.setLocalCertificates(chain);
+                return chain != null;
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public long findSession(byte[] id) {
+            return context.serverSessionContext.findSession(id, handshakeSession);
+        }
+
+        @Override
         public boolean newSession(long nativeSession) {
             try {
                 HiTlsSession owner = session != null ? session : handshakeSession;
-                if (owner == null || peerKey == null) {
+                if (owner == null) {
                     return false;
                 }
                 if (session == null) {
                     // TLS 1.2 hands the session out before the handshake has been wrapped up.
                     refreshHandshakeSession();
                 }
-                return context.clientSessionContext.putResumable(peerKey, nativeSession, owner);
+                HiTlsSessionContext sessions = params.clientMode
+                    ? context.clientSessionContext : context.serverSessionContext;
+                return sessions.putResumable(peerKey, nativeSession, owner);
             } catch (RuntimeException e) {
                 return false;
             }

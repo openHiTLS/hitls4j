@@ -254,6 +254,24 @@ public class HiTlsInteropTest extends BaseTest {
     }
 
     @Test
+    public void tls13ClientAuthenticationUsesCertificateSignatures() throws Exception {
+        assumeJdkProvider(TLS13);
+        TestPki.Identity rsa = TestPki.client(TestPki.RSA);
+        for (String algorithm : new String[] {"PKIX", "NewSunX509"}) {
+            SSLContext client = TestPki.hitlsContext("TLS", TestPki.keyManagers(algorithm, rsa), TestPki.trustRoot());
+            EnginePair pair = EnginePair.tls(client, context(JDK, TestPki.server(TestPki.RSA)));
+            pair.client.setEnabledProtocols(new String[] {TLS13});
+            pair.server.setNeedClientAuth(true);
+            pair.handshake();
+            assertArrayEquals(algorithm, rsa.chain, pair.server.getSession().getPeerCertificates());
+            ExtendedSSLSession session = (ExtendedSSLSession) pair.client.getSession();
+            assertTrue(algorithm, Arrays.asList(session.getPeerSupportedSignatureAlgorithms())
+                .contains(rsa.leaf().getSigAlgName()));
+            pair.close(pair.client);
+        }
+    }
+
+    @Test
     public void tlsClientAuthenticationMissing() throws Exception {
         for (String protocol : new String[] {TLS13, TLS12}) {
             assumeJdkProvider(protocol);

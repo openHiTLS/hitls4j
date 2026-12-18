@@ -64,10 +64,6 @@ extern "C" {
 #define org_openhitls_crypto_core_TlsNative_SNI_NO_ACK 1L
 #undef org_openhitls_crypto_core_TlsNative_SNI_REJECT
 #define org_openhitls_crypto_core_TlsNative_SNI_REJECT 2L
-#undef org_openhitls_crypto_core_TlsNative_SHUTDOWN_SENT
-#define org_openhitls_crypto_core_TlsNative_SHUTDOWN_SENT 1L
-#undef org_openhitls_crypto_core_TlsNative_SHUTDOWN_RECEIVED
-#define org_openhitls_crypto_core_TlsNative_SHUTDOWN_RECEIVED 2L
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    initIDs
@@ -110,14 +106,6 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configFree
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
- * Method:    configSetSessionCacheSize
- * Signature: (JI)V
- */
-JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSessionCacheSize
-  (JNIEnv *, jclass, jlong, jint);
-
-/*
- * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    configSetSessionTimeout
  * Signature: (JJ)V
  */
@@ -126,19 +114,11 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSession
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
- * Method:    configRemoveSession
- * Signature: (J[B)V
- */
-JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configRemoveSession
-  (JNIEnv *, jclass, jlong, jbyteArray);
-
-/*
- * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    connNew
- * Signature: (JZZ)J
+ * Signature: (JZZZ)J
  */
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew
-  (JNIEnv *, jclass, jlong, jboolean, jboolean);
+  (JNIEnv *, jclass, jlong, jboolean, jboolean, jboolean);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
@@ -171,6 +151,14 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetCipherSui
  */
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetNamedGroups
   (JNIEnv *, jclass, jlong, jbyteArray);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    connSetSignatureSchemes
+ * Signature: (J[Ljava/lang/String;)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetSignatureSchemes
+  (JNIEnv *, jclass, jlong, jobjectArray);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
@@ -222,11 +210,27 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetSer
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    connSetMaxSendFragment
+ * Signature: (JI)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetMaxSendFragment
+  (JNIEnv *, jclass, jlong, jint);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    connSetMtu
  * Signature: (JI)V
  */
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetMtu
   (JNIEnv *, jclass, jlong, jint);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    connDisableRetransmissions
+ * Signature: (J)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connDisableRetransmissions
+  (JNIEnv *, jclass, jlong);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
@@ -390,18 +394,18 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_TlsNative_connIsSessio
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
- * Method:    connGetShutdownState
- * Signature: (J)I
- */
-JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetShutdownState
-  (JNIEnv *, jclass, jlong);
-
-/*
- * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    connGetMaxWriteSize
  * Signature: (J)I
  */
 JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetMaxWriteSize
+  (JNIEnv *, jclass, jlong);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    sessionDup
+ * Signature: (J)J
+ */
+JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_sessionDup
   (JNIEnv *, jclass, jlong);
 
 /*

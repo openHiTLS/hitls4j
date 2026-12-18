@@ -15,13 +15,18 @@
 
 package org.openhitls.crypto.jsse;
 
+import java.nio.ByteBuffer;
+import java.security.AlgorithmConstraints;
 import java.security.Principal;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.SNIServerName;
@@ -42,11 +47,7 @@ final class HiTlsSession extends ExtendedSSLSession {
     /** Largest DTLS record: header and worst case expansion of a full fragment. */
     static final int DTLS_PACKET_BUFFER_SIZE = 16717;
 
-    /*
-     * openHiTLS does not report which signature schemes were exchanged. The trust and key
-     * managers of the JDK only use these lists to reject algorithms that are not on them, so the
-     * schemes the stack accepts by default are listed.
-     */
+    /** Local fallback before handshake. */
     private static final String[] SIGNATURE_ALGORITHMS = {
         "ML-DSA-44", "ML-DSA-65", "ML-DSA-87",
         "SHA256withECDSA", "SHA384withECDSA", "SHA512withECDSA",
@@ -72,9 +73,16 @@ final class HiTlsSession extends ExtendedSSLSession {
     private volatile String cipherSuite = HiTlsCipherSuite.NULL_SUITE;
     private volatile X509Certificate[] peerCertificates;
     private volatile X509Certificate[] localCertificates;
+    private List<ByteBuffer> tickets;
+    private long ticketExpiry = Long.MAX_VALUE;
     private volatile List<SNIServerName> requestedServerNames = Collections.emptyList();
     private volatile String identificationAlgorithm;
-    private volatile boolean valid;
+    private volatile AtomicBoolean validity;
+    /** Owned by the session context and accessed under its lock. */
+    HiTlsSessionContext.Resumable resumable;
+    HiTlsSessionContext.Resumable offered;
+    private volatile HiTlsSignatureScheme.Selection signatureSchemes;
+    private volatile String[] peerSignatureAlgorithms = new String[0];
 
     HiTlsSession(HiTlsSessionContext context, String peerHost, int peerPort, boolean dtls) {
         this.context = context;
@@ -102,6 +110,42 @@ final class HiTlsSession extends ExtendedSSLSession {
         return peerCertificates != null;
     }
 
+    void setSignatureSchemes(HiTlsSignatureScheme.Selection schemes) {
+        signatureSchemes = schemes;
+    }
+
+    void checkPeerSignatures(X509Certificate[] chain, X509Certificate[] anchors) throws CertificateException {
+        if (signatureSchemes != null && chain != null) {
+            signatureSchemes.checkChain(chain, anchors);
+        }
+    }
+
+    void checkConstraints(AlgorithmConstraints constraints, X509Certificate[] anchors) throws CertificateException {
+        checkPeerSignatures(peerCertificates, anchors);
+        DisabledAlgorithms.checkConstraints(peerCertificates, anchors, constraints);
+        DisabledAlgorithms.checkConstraints(localCertificates, null, constraints);
+    }
+
+    void addTicket(ByteBuffer id, int lifetime) {
+        if (tickets == null) {
+            tickets = new ArrayList<>(2);
+        }
+        tickets.add(id);
+        ticketExpiry = Math.min(ticketExpiry, creationTime + lifetime * 1000L);
+    }
+
+    long ticketExpiry() {
+        return ticketExpiry;
+    }
+
+    List<ByteBuffer> tickets() {
+        return tickets == null ? Collections.emptyList() : tickets;
+    }
+
+    X509Certificate[] localChain() {
+        return localCertificates;
+    }
+
     void setLocalCertificates(X509Certificate[] chain) {
         this.localCertificates = chain;
     }
@@ -120,9 +164,33 @@ final class HiTlsSession extends ExtendedSSLSession {
         return identificationAlgorithm;
     }
 
-    /** Marks the session as established. */
-    void setValid() {
-        this.valid = true;
+    /** A server revokes every view of a resumed session by its shared ID. */
+    void establish(HiTlsSession previous) {
+        lastAccessedTime = System.currentTimeMillis();
+        if (previous != null) {
+            creationTime = previous.creationTime;
+            validity = previous.validity;
+        } else {
+            validity = new AtomicBoolean(true);
+        }
+    }
+
+    boolean isEstablished() {
+        return validity != null;
+    }
+
+    void markInvalid() {
+        if (validity != null) {
+            validity.set(false);
+        }
+    }
+
+    boolean expireIfCreatedBy(long cutoff) {
+        if (creationTime > cutoff && (tickets == null || System.currentTimeMillis() < ticketExpiry)) {
+            return false;
+        }
+        markInvalid();
+        return true;
     }
 
     /** Takes over what a resumed handshake does not exchange again. */
@@ -137,10 +205,6 @@ final class HiTlsSession extends ExtendedSSLSession {
         if (this.identificationAlgorithm == null) {
             this.identificationAlgorithm = original.identificationAlgorithm;
         }
-    }
-
-    void touch() {
-        this.lastAccessedTime = System.currentTimeMillis();
     }
 
     // ---- SSLSession --------------------------------------------------------------------------
@@ -167,7 +231,7 @@ final class HiTlsSession extends ExtendedSSLSession {
 
     @Override
     public void invalidate() {
-        valid = false;
+        markInvalid();
         if (context != null) {
             context.remove(this);
         }
@@ -175,14 +239,14 @@ final class HiTlsSession extends ExtendedSSLSession {
 
     @Override
     public boolean isValid() {
-        if (!valid) {
+        AtomicBoolean state = validity;
+        if (state == null || !state.get()) {
             return false;
         }
-        if (context != null && context.isExpired(this)) {
-            valid = false;
-            return false;
+        if (context != null) {
+            context.expireIfNeeded(this);
         }
-        return true;
+        return state.get();
     }
 
     @Override
@@ -304,12 +368,16 @@ final class HiTlsSession extends ExtendedSSLSession {
 
     @Override
     public String[] getLocalSupportedSignatureAlgorithms() {
-        return SIGNATURE_ALGORITHMS.clone();
+        return signatureSchemes == null ? SIGNATURE_ALGORITHMS.clone() : signatureSchemes.certificateAlgorithms();
+    }
+
+    void setPeerSignatureAlgorithms(byte[] schemes) {
+        peerSignatureAlgorithms = HiTlsSignatureScheme.peerAlgorithms(schemes);
     }
 
     @Override
     public String[] getPeerSupportedSignatureAlgorithms() {
-        return SIGNATURE_ALGORITHMS.clone();
+        return peerSignatureAlgorithms.clone();
     }
 
     @Override

@@ -16,12 +16,18 @@
 package org.openhitls.crypto.jsse;
 
 import java.nio.charset.StandardCharsets;
+import java.security.AlgorithmConstraints;
+import java.security.AlgorithmParameters;
+import java.security.CryptoPrimitive;
+import java.security.GeneralSecurityException;
+import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import org.openhitls.crypto.core.TlsNative;
 
@@ -52,6 +58,7 @@ final class HiTlsNamedGroup {
 
     private static final List<HiTlsNamedGroup> SUPPORTED;
     private static final Map<String, HiTlsNamedGroup> BY_NAME;
+    private static final Set<CryptoPrimitive> AGREEMENT = Collections.singleton(CryptoPrimitive.KEY_AGREEMENT);
 
     /** Standard name. */
     final String name;
@@ -121,7 +128,7 @@ final class HiTlsNamedGroup {
         return (versions & (dtls ? DTLS12 : TLS12)) != 0;
     }
 
-    /** Returns the groups that can be enabled for TLS or for DTLS, the defaults first. */
+    /** Returns the groups supported for TLS or DTLS, the defaults first. */
     static String[] supportedNames(boolean dtls) {
         List<String> names = new ArrayList<>();
         for (HiTlsNamedGroup group : SUPPORTED) {
@@ -174,6 +181,56 @@ final class HiTlsNamedGroup {
             selected[i] = groups.get(i).name;
         }
         return selected;
+    }
+
+    static String[] permitted(String[] names, boolean dtls, AlgorithmConstraints constraints) {
+        if (constraints == null) {
+            return names;
+        }
+        List<String> allowed = new ArrayList<>();
+        for (HiTlsNamedGroup group : resolve(names, dtls)) {
+            if (group.permittedBy(constraints)) {
+                allowed.add(group.name);
+            }
+        }
+        return allowed.toArray(new String[0]);
+    }
+
+    private boolean permittedBy(AlgorithmConstraints constraints) {
+        if (kind == FINITE_FIELD) {
+            return constraints.permits(AGREEMENT, name, null)
+                && constraints.permits(AGREEMENT, "DiffieHellman", null);
+        }
+        String curve = name;
+        if (kind == HYBRID) {
+            int kem = name.indexOf("MLKEM");
+            curve = key(name.substring(0, kem));
+            if (!constraints.permits(AGREEMENT, name, null)
+                    || !constraints.permits(Collections.singleton(CryptoPrimitive.KEY_ENCAPSULATION),
+                        "ML-KEM-" + name.substring(kem + "MLKEM".length()), null)) {
+                return false;
+            }
+        }
+        return permitsCurve(constraints, curve);
+    }
+
+    /** A signing curve need not be in the configured key exchange group list. */
+    static boolean permitsCurve(AlgorithmConstraints constraints, String curve) {
+        if (!constraints.permits(AGREEMENT, curve, null)) {
+            return false;
+        }
+        if ("x25519".equals(curve)) {
+            return constraints.permits(AGREEMENT, "XDH", null);
+        }
+        AlgorithmParameters parameters;
+        try {
+            parameters = AlgorithmParameters.getInstance("EC");
+            parameters.init(new ECGenParameterSpec(curve));
+        } catch (GeneralSecurityException e) {
+            // Some curves are available only in openHiTLS.
+            parameters = null;
+        }
+        return constraints.permits(AGREEMENT, "EC", parameters);
     }
 
     private static List<HiTlsNamedGroup> resolve(String[] names, boolean dtls) {

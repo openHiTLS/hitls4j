@@ -44,6 +44,20 @@ public class HostnameCheckerTest extends BaseTest {
         assertTrue(HostnameChecker.isIpLiteral("1:2:3:4:5:6:7:8"));
         // IPv6 with an RFC 6874 zone id.
         assertTrue(HostnameChecker.isIpLiteral("fe80::1%eth0"));
+        assertTrue(HostnameChecker.isIpLiteral("::ffff:192.168.0.1%1"));
+        // An IPv4 tail stands for the last two groups, and only at the end of the address.
+        assertTrue(HostnameChecker.isIpLiteral("64:ff9b::192.0.2.33"));
+        assertTrue(HostnameChecker.isIpLiteral("2001:db8::1:192.0.2.33"));
+        assertFalse("an IPv4 tail before ::", HostnameChecker.isIpLiteral("1.2.3.4::"));
+        assertFalse("an IPv4 tail in the middle", HostnameChecker.isIpLiteral("1:2.3.4.5::6"));
+        assertFalse("an IPv4 tail inside a group", HostnameChecker.isIpLiteral("1:2:3:4:5:6:1.2.3.4:8"));
+        // A zone id belongs to an IPv6 address only, and is not optional.
+        assertFalse(HostnameChecker.isIpLiteral("1.2.3.4%eth0"));
+        assertFalse(HostnameChecker.isIpLiteral("fe80::1%"));
+        assertFalse(HostnameChecker.isIpLiteral("%eth0"));
+        // Hex digits are ASCII: full-width digits are not hex in an address.
+        assertFalse(HostnameChecker.isIpLiteral("ｆe80::1"));
+        assertFalse(HostnameChecker.isIpLiteral("fe80::１"));
 
         assertFalse(HostnameChecker.isIpLiteral("localhost"));
         assertFalse(HostnameChecker.isIpLiteral("example.com"));

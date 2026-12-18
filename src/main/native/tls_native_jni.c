@@ -50,6 +50,7 @@
 #include "hitls_pki_errno.h"
 #include "hitls_pki_types.h"
 #include "hitls_pki_x509.h"
+#include "hitls_psk.h"
 #include "hitls_session.h"
 #include "hitls_sni.h"
 #include "hitls_type.h"
@@ -81,6 +82,8 @@
 #define ALERT_INTERNAL_ERROR_VALUE 80
 #define ALERT_UNRECOGNIZED_NAME 112
 #define EXTENSION_SERVER_NAME 0
+#define EXTENSION_SIGNATURE_ALGORITHMS 13
+#define EXTENSION_SIGNATURE_ALGORITHMS_CERT 50
 #define SERVER_NAME_TYPE_HOST 0
 
 /* IPv4 header (20) + UDP header (8): what a UDP transport adds to every datagram. */
@@ -91,7 +94,9 @@
 /* An idle outbound queue larger than this is released instead of being kept for reuse. */
 #define OUT_QUEUE_KEEP_LIMIT (64 * 1024)
 #define MAX_CIPHER_SUITES 256
+#define MAX_SIGNATURE_SCHEMES 64
 
+#define TLS_RECORD_HEADER_LEN 5
 /* DTLS record layout, RFC 6347 section 4.1 and 4.2.2. */
 #define DTLS_RECORD_HEADER_LEN 13
 #define DTLS_HANDSHAKE_HEADER_LEN 12
@@ -99,7 +104,13 @@
 #define DTLS13_CIPHERTEXT_FIRST_BYTE 0x20
 #define REC_HANDSHAKE 22
 #define HS_CLIENT_HELLO 1
+#define HS_SERVER_HELLO 2
 #define HS_HELLO_VERIFY_REQUEST 3
+#define HS_NEW_SESSION_TICKET 4
+#define HS_CERTIFICATE_REQUEST 13
+#define CERT_TYPE_RSA_SIGN 1
+#define CERT_TYPE_ECDSA_SIGN 64
+#define TLS_HANDSHAKE_HEADER_LEN 4
 #define DTLS10_VERSION_MAJOR 0xfe
 #define DTLS10_VERSION_MINOR 0xff
 /* Both bytes of the DTLCP version 0x0101. */
@@ -118,6 +129,7 @@ typedef struct {
     BSL_UIO *uio;
     bool isClient;
     bool isDtls;
+    bool retransmissionsDisabled;
 
     /* Valid only while a JNI call that may reach Java callbacks is in progress. */
     JNIEnv *env;
@@ -166,6 +178,9 @@ typedef struct {
     bool fatalAlertReceived;
     /* What Java decided about the server_name of the ClientHello being processed. */
     int32_t sniDecision;
+    /* (D)TLS 1.2 certificate_types further restricts the shared signature schemes. */
+    bool excludeRsaSign;
+    bool excludeEcdsaSign;
 } TlsConn;
 
 static jclass g_sslExceptionClass = NULL;
@@ -175,6 +190,9 @@ static jmethodID g_verifyMethod = NULL;
 static jmethodID g_selectCertMethod = NULL;
 static jmethodID g_selectAlpnMethod = NULL;
 static jmethodID g_serverNameMethod = NULL;
+static jmethodID g_peerSchemesMethod = NULL;
+static jmethodID g_ticketMethod = NULL;
+static jmethodID g_findSessionMethod = NULL;
 static jmethodID g_newSessionMethod = NULL;
 static BSL_UIO_Method *g_streamMethod = NULL;
 static BSL_UIO_Method *g_datagramMethod = NULL;
@@ -424,8 +442,8 @@ static bool DatagramAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
         UseDtlsVersionBeforeNegotiation(node->data, len);
         free(conn->helloVerify);
         /* Without memory for the copy the request is simply not repeated. */
-        conn->helloVerify = StartsWithPlainHandshake(node->data, len, HS_HELLO_VERIFY_REQUEST) ?
-            DatagramNew(node->data, len) : NULL;
+        conn->helloVerify = !conn->retransmissionsDisabled &&
+            StartsWithPlainHandshake(node->data, len, HS_HELLO_VERIFY_REQUEST) ? DatagramNew(node->data, len) : NULL;
     }
     DatagramEnqueue(conn, node);
     conn->dgramWritten++;
@@ -506,7 +524,7 @@ static void DropLastFlight(TlsConn *conn)
  */
 static void KeepLastFlight(TlsConn *conn, const Datagram *queuedBefore)
 {
-    if (!conn->isDtls) {
+    if (!conn->isDtls || conn->retransmissionsDisabled) {
         return;
     }
     uint16_t version = 0;
@@ -921,6 +939,48 @@ static int32_t VerifyCallback(HITLS_CERT_StoreCtx *storeCtx, void *arg)
     return 0;
 }
 
+static bool ClientKeyAllowed(const TlsConn *conn, int32_t type)
+{
+    switch (type) {
+        case TLS_CERT_KEY_TYPE_ECDSA:
+        case TLS_CERT_KEY_TYPE_ED25519:
+            return !conn->excludeEcdsaSign;
+        case TLS_CERT_KEY_TYPE_RSA:
+        case TLS_CERT_KEY_TYPE_RSA_PSS:
+            return !conn->excludeRsaSign;
+        case TLS_CERT_KEY_TYPE_ML_DSA:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static jintArray ClientSignatureSchemes(const TlsConn *conn)
+{
+    JNIEnv *env = conn->env;
+    int32_t count = HITLS_GetSharedSigAlgs(conn->ctx, -1, NULL, NULL, NULL);
+    jintArray result = (*env)->NewIntArray(env, count);
+    if (result == NULL || count == 0) {
+        return result;
+    }
+    jint *schemes = (*env)->GetIntArrayElements(env, result, NULL);
+    if (schemes == NULL) {
+        (*env)->DeleteLocalRef(env, result);
+        return NULL;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        uint16_t scheme;
+        int32_t type;
+        if (HITLS_GetSharedSigAlgs(conn->ctx, i, &scheme, &type, NULL) == 0) {
+            break;
+        }
+        /* Zero is not a signature scheme and is ignored by the Java lookup. */
+        schemes[i] = ClientKeyAllowed(conn, type) ? scheme : 0;
+    }
+    (*env)->ReleaseIntArrayElements(env, result, schemes, 0);
+    return result;
+}
+
 static int32_t CertCallback(HITLS_Ctx *ctx, void *arg)
 {
     (void)arg;
@@ -929,7 +989,13 @@ static int32_t CertCallback(HITLS_Ctx *ctx, void *arg)
         return 0;
     }
     JNIEnv *env = conn->env;
-    jboolean ok = (*env)->CallBooleanMethod(env, conn->callbacks, g_selectCertMethod);
+    jintArray schemes = ClientSignatureSchemes(conn);
+    if (schemes == NULL) {
+        StashException(conn);
+        return 0;
+    }
+    jboolean ok = (*env)->CallBooleanMethod(env, conn->callbacks, g_selectCertMethod, schemes);
+    (*env)->DeleteLocalRef(env, schemes);
     if ((*env)->ExceptionCheck(env)) {
         StashException(conn);
         return 0;
@@ -1018,6 +1084,149 @@ static jbyteArray ClientHelloHostName(JNIEnv *env, HITLS_Ctx *ctx, bool *failed)
     return NULL;
 }
 
+static uint32_t ReadUint16(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 8) | p[1];
+}
+
+static jbyteArray CallbackBytes(TlsConn *conn, const uint8_t *data, uint32_t len)
+{
+    JNIEnv *env = conn->env;
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
+    if (bytes == NULL) {
+        StashException(conn);
+        return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)data);
+    return bytes;
+}
+
+static void PeerSchemes(TlsConn *conn, const uint8_t *data, uint32_t len)
+{
+    if (len < 2 || ReadUint16(data) > len - 2 || (ReadUint16(data) & 1u) != 0) {
+        return;
+    }
+    JNIEnv *env = conn->env;
+    jbyteArray bytes = CallbackBytes(conn, data + 2, ReadUint16(data));
+    if (bytes != NULL) {
+        (*env)->CallVoidMethod(env, conn->callbacks, g_peerSchemesMethod, bytes);
+        (*env)->DeleteLocalRef(env, bytes);
+        StashException(conn);
+    }
+}
+
+static void CertificateRequestSchemes(TlsConn *conn, bool is13, const uint8_t *body, uint32_t len)
+{
+    /* certificate_types (1.2) or certificate_request_context (1.3). */
+    if (len == 0 || len - 1 < body[0]) {
+        return;
+    }
+    uint32_t pos = 1u + body[0];
+    conn->excludeRsaSign = !is13 && memchr(body + 1, CERT_TYPE_RSA_SIGN, body[0]) == NULL;
+    conn->excludeEcdsaSign = !is13 && memchr(body + 1, CERT_TYPE_ECDSA_SIGN, body[0]) == NULL;
+    if (!is13) {
+        PeerSchemes(conn, body + pos, len - pos);
+        return;
+    }
+    if (len - pos < 2 || ReadUint16(body + pos) != len - pos - 2) {
+        return;
+    }
+    pos += 2;
+    /* RFC 8446 section 4.2.3: signature_algorithms_cert takes precedence for certificate signatures. */
+    const uint8_t *schemes = NULL;
+    uint32_t schemesLen = 0;
+    while (len - pos >= 4) {
+        uint32_t type = ReadUint16(body + pos);
+        uint32_t size = ReadUint16(body + pos + 2);
+        pos += 4;
+        if (size > len - pos) {
+            return;
+        }
+        if (type == EXTENSION_SIGNATURE_ALGORITHMS_CERT ||
+            (type == EXTENSION_SIGNATURE_ALGORITHMS && schemes == NULL)) {
+            schemes = body + pos;
+            schemesLen = size;
+        }
+        pos += size;
+    }
+    if (pos == len && schemes != NULL) {
+        PeerSchemes(conn, schemes, schemesLen);
+    }
+}
+
+static bool NotifyTicket(TlsConn *conn, const uint8_t *ticket, uint32_t len, jint lifetime)
+{
+    JNIEnv *env = conn->env;
+    jbyteArray bytes = CallbackBytes(conn, ticket, len);
+    if (bytes == NULL) {
+        return false;
+    }
+    jboolean accepted = (*env)->CallBooleanMethod(env, conn->callbacks, g_ticketMethod, bytes, lifetime);
+    (*env)->DeleteLocalRef(env, bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        StashException(conn);
+        return false;
+    }
+    return accepted == JNI_TRUE;
+}
+
+/* Decline this identity without aborting the handshake. */
+static int32_t DeclineTicket(uint8_t *name, uint32_t size, HITLS_CipherParameters *cipher, uint8_t encrypt)
+{
+    (void)name;
+    (void)size;
+    (void)cipher;
+    (void)encrypt;
+    return HITLS_TICKET_KEY_RET_FAIL;
+}
+
+static int32_t OfferedTicket(HITLS_Ctx *ctx, const uint8_t *id, uint32_t len, HITLS_Session **session)
+{
+    TlsConn *conn = (TlsConn *)HITLS_GetUserData(ctx);
+    *session = NULL;
+    if (conn == NULL || conn->env == NULL || conn->callbacks == NULL || id == NULL || len > UINT16_MAX) {
+        return HITLS_PSK_FIND_SESSION_CB_FAIL;
+    }
+    /* openHiTLS tries the encrypted ticket after this callback returns no external PSK. */
+    bool live = NotifyTicket(conn, id, len, -1);
+    int32_t ret = HITLS_CFG_SetTicketKeyCallback(HITLS_GetGlobalConfig(ctx), live ? NULL : DeclineTicket);
+    return ret == HITLS_SUCCESS ? HITLS_PSK_FIND_SESSION_CB_SUCCESS : HITLS_PSK_FIND_SESSION_CB_FAIL;
+}
+
+static void MessageCallback(int32_t sending, int32_t version, int32_t type, const void *msg, uint32_t len,
+    HITLS_Ctx *ctx, void *arg)
+{
+    (void)arg;
+    if (type != REC_HANDSHAKE || msg == NULL) {
+        return;
+    }
+    TlsConn *conn = (TlsConn *)HITLS_GetUserData(ctx);
+    if (conn == NULL || conn->env == NULL || conn->callbacks == NULL) {
+        return;
+    }
+    uint32_t header = conn->isDtls ? DTLS_HANDSHAKE_HEADER_LEN : TLS_HANDSHAKE_HEADER_LEN;
+    if (len <= header) {
+        return;
+    }
+    const uint8_t *data = (const uint8_t *)msg;
+    const uint8_t *body = data + header;
+    len -= header;
+    bool is13 = version == HITLS_VERSION_TLS13 || version == HITLS_VERSION_DTLS13;
+    if (conn->isClient && !sending && data[0] == HS_CERTIFICATE_REQUEST) {
+        CertificateRequestSchemes(conn, is13, body, len);
+    } else if (!conn->isClient && sending && data[0] == HS_SERVER_HELLO && is13) {
+        /* Ticket selection is over. A full handshake must be able to issue new tickets. */
+        (void)HITLS_CFG_SetTicketKeyCallback(HITLS_GetGlobalConfig(ctx), NULL);
+    } else if (!conn->isClient && sending && data[0] == HS_NEW_SESSION_TICKET && is13 && len >= 9) {
+        /* RFC 8446 section 4.6.1: lifetime, age_add, opaque nonce, opaque ticket. */
+        uint32_t pos = 9u + body[8];
+        if (pos + 2 <= len && ReadUint16(body + pos) <= len - pos - 2) {
+            uint32_t lifetime = (ReadUint16(body) << 16) | ReadUint16(body + 2);
+            NotifyTicket(conn, body + pos + 2, ReadUint16(body + pos), (jint)lifetime);
+        }
+    }
+}
+
 /*
  * Servers: runs before the stack looks at the ClientHello. TLS 1.3 is only negotiated if a
  * certificate is already installed at that point, so this is where Java decides about the
@@ -1033,6 +1242,15 @@ static int32_t ClientHelloCallback(HITLS_Ctx *ctx, int32_t *alert, void *arg)
     JNIEnv *env = conn->env;
     if (alert != NULL) {
         *alert = ALERT_INTERNAL_ERROR_VALUE;
+    }
+    uint8_t *schemes = NULL;
+    uint32_t schemesLen = 0;
+    if (HITLS_ClientHelloGetExtension(ctx, EXTENSION_SIGNATURE_ALGORITHMS_CERT, &schemes, &schemesLen) ==
+        HITLS_CALLBACK_CLIENT_HELLO_EXTENSION_NOT_FOUND) {
+        (void)HITLS_ClientHelloGetExtension(ctx, EXTENSION_SIGNATURE_ALGORITHMS, &schemes, &schemesLen);
+    }
+    if (schemes != NULL) {
+        PeerSchemes(conn, schemes, schemesLen);
     }
     conn->sniDecision = SNI_NO_ACK;
     bool failed = false;
@@ -1056,7 +1274,7 @@ static int32_t ClientHelloCallback(HITLS_Ctx *ctx, int32_t *alert, void *arg)
         }
         conn->sniDecision = decision;
     }
-    jboolean ok = (*env)->CallBooleanMethod(env, conn->callbacks, g_selectCertMethod);
+    jboolean ok = (*env)->CallBooleanMethod(env, conn->callbacks, g_selectCertMethod, NULL);
     if ((*env)->ExceptionCheck(env)) {
         StashException(conn);
         return HITLS_CLIENT_HELLO_FAILED;
@@ -1083,11 +1301,37 @@ static int32_t ServerNameCallback(HITLS_Ctx *ctx, int *alert, void *arg)
     return HITLS_ACCEPT_SNI_ERR_NOACK;
 }
 
+static HITLS_Session *FindSessionCallback(HITLS_Ctx *ctx, const uint8_t *id, int32_t len, int32_t *copy)
+{
+    TlsConn *conn = (TlsConn *)HITLS_GetUserData(ctx);
+    if (conn == NULL || conn->env == NULL || conn->callbacks == NULL || id == NULL ||
+        len <= 0 || len > (int32_t)HITLS_SESSION_ID_MAX_SIZE) {
+        return NULL;
+    }
+    JNIEnv *env = conn->env;
+    jbyteArray bytes = CallbackBytes(conn, id, (uint32_t)len);
+    if (bytes == NULL) {
+        return NULL;
+    }
+    jlong handle = (*env)->CallLongMethod(env, conn->callbacks, g_findSessionMethod, bytes);
+    (*env)->DeleteLocalRef(env, bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        StashException(conn);
+        return NULL;
+    }
+    *copy = 0;
+    return (HITLS_Session *)(uintptr_t)handle;
+}
+
 static int32_t NewSessionCallback(HITLS_Ctx *ctx, HITLS_Session *session)
 {
     TlsConn *conn = (TlsConn *)HITLS_GetUserData(ctx);
-    /* Servers resume from the session cache and tickets kept inside openHiTLS. */
-    if (conn == NULL || !conn->isClient || conn->env == NULL || conn->callbacks == NULL || session == NULL) {
+    if (conn == NULL || conn->env == NULL || conn->callbacks == NULL || session == NULL) {
+        return 0;
+    }
+    /* Java checks the current timeout before each server ID lookup. A second, fixed
+     * deadline here would prevent extending a live session. */
+    if (!conn->isClient && HITLS_SESS_SetTimeout(session, UINT32_MAX) != HITLS_SUCCESS) {
         return 0;
     }
     JNIEnv *env = conn->env;
@@ -1152,13 +1396,17 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_initIDs(JNIEnv *
         return;
     }
     g_verifyMethod = (*env)->GetMethodID(env, callbacks, "verifyCertificateChain", "([[B)I");
-    g_selectCertMethod = (*env)->GetMethodID(env, callbacks, "selectCertificate", "()Z");
+    g_selectCertMethod = (*env)->GetMethodID(env, callbacks, "selectCertificate", "([I)Z");
     g_selectAlpnMethod = (*env)->GetMethodID(env, callbacks, "selectApplicationProtocol", "([B)I");
     g_serverNameMethod = (*env)->GetMethodID(env, callbacks, "serverNameRequested", "([B)I");
+    g_peerSchemesMethod = (*env)->GetMethodID(env, callbacks, "peerSignatureSchemes", "([B)V");
+    g_ticketMethod = (*env)->GetMethodID(env, callbacks, "sessionTicket", "([BI)Z");
+    g_findSessionMethod = (*env)->GetMethodID(env, callbacks, "findSession", "([B)J");
     g_newSessionMethod = (*env)->GetMethodID(env, callbacks, "newSession", "(J)Z");
     (*env)->DeleteLocalRef(env, callbacks);
     if (g_verifyMethod == NULL || g_selectCertMethod == NULL || g_selectAlpnMethod == NULL ||
-        g_serverNameMethod == NULL || g_newSessionMethod == NULL) {
+        g_serverNameMethod == NULL || g_findSessionMethod == NULL || g_newSessionMethod == NULL ||
+        g_peerSchemesMethod == NULL || g_ticketMethod == NULL) {
         return;
     }
 
@@ -1214,22 +1462,20 @@ JNIEXPORT jstring JNICALL Java_org_openhitls_crypto_core_TlsNative_cipherSuiteNa
 
 /* ---- config ----------------------------------------------------------------------------- */
 
-JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEnv *env, jclass cls,
-    jboolean dtls, jboolean server)
+static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool server)
 {
-    (void)cls;
     static const uint8_t sessionIdCtx[] = "hitls4j";
     if (g_streamMethod == NULL) {
         ThrowByName(env, "java/lang/IllegalStateException", "TLS native layer is not initialized");
-        return 0;
+        return NULL;
     }
     HITLS_Config *config = dtls ? HITLS_CFG_NewDTLSConfig() : HITLS_CFG_NewTLSConfig();
     if (config == NULL) {
         ThrowHitlsError(env, NULL, "HITLS_CFG_NewConfig", BSL_ERR_PeekLastError(), false);
-        return 0;
+        return NULL;
     }
-    uint32_t cacheMode = server ? HITLS_SESS_CACHE_SERVER
-        : (HITLS_SESS_CACHE_CLIENT | HITLS_SESS_DISABLE_INTERNAL_STORE);
+    uint32_t cacheMode = (server ? HITLS_SESS_CACHE_SERVER : HITLS_SESS_CACHE_CLIENT) |
+        HITLS_SESS_DISABLE_INTERNAL_STORE | HITLS_SESS_DISABLE_INTERNAL_LOOKUP;
     int32_t ret = HITLS_CFG_SetSessionCacheMode(config, cacheMode);
     if (ret == HITLS_SUCCESS) {
         ret = HITLS_CFG_SetCertVerifyCb(config, VerifyCallback, NULL);
@@ -1237,16 +1483,22 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEn
     if (ret == HITLS_SUCCESS) {
         ret = HITLS_CFG_SetNewSessionCb(config, NewSessionCallback);
     }
+    if (ret == HITLS_SUCCESS && server) {
+        ret = HITLS_CFG_SetSessionGetCb(config, FindSessionCallback);
+    }
+    if (ret == HITLS_SUCCESS && server) {
+        ret = HITLS_CFG_SetPskFindSessionCallback(config, OfferedTicket);
+    }
     if (ret == HITLS_SUCCESS && !server) {
         /* A client picks its certificate when the server asks for one. */
         ret = HITLS_CFG_SetCertCb(config, CertCallback, NULL);
     }
     if (ret == HITLS_SUCCESS && server) {
-        /* A server caches sessions by id so that SSLSession.invalidate() can revoke resumption.
-         * (D)TLS 1.2 tickets would bypass that: they are stateless and not revocable. TLS 1.3
-         * tickets are still issued, since openHiTLS gates those on the ticket count, not here. */
-        (void)HITLS_CFG_SetSessionTicketSupport(config, false);
-        ret = HITLS_CFG_SetClientHelloCb(config, ClientHelloCallback, NULL);
+        /* Use IDs for (D)TLS 1.2. openHiTLS controls 1.3 tickets separately. */
+        ret = HITLS_CFG_SetSessionTicketSupport(config, false);
+        if (ret == HITLS_SUCCESS) {
+            ret = HITLS_CFG_SetClientHelloCb(config, ClientHelloCallback, NULL);
+        }
         if (ret == HITLS_SUCCESS) {
             ret = HITLS_CFG_SetAlpnProtosSelectCb(config, AlpnSelectCallback, NULL);
         }
@@ -1264,9 +1516,47 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEn
     if (ret != HITLS_SUCCESS) {
         HITLS_CFG_FreeConfig(config);
         ThrowHitlsError(env, NULL, "HITLS_CFG setup", ret, false);
-        return 0;
+        return NULL;
     }
-    return (jlong)(uintptr_t)config;
+    return config;
+}
+
+JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEnv *env, jclass cls,
+    jboolean dtls, jboolean server)
+{
+    (void)cls;
+    return (jlong)(uintptr_t)NewConfig(env, dtls, server);
+}
+
+/* Ticket callbacks belong to the configuration. Keep a server's selection local to
+ * one connection while sharing the SSLContext's native ticket key and lifetime. */
+static HITLS_Ctx *NewServerConnection(JNIEnv *env, HITLS_Config *shared, bool dtls)
+{
+    HITLS_Config *config = NewConfig(env, dtls, true);
+    if (config == NULL) {
+        return NULL;
+    }
+    /* HITLS_CFG_GetSessionTicketKey: 16-byte name and two 32-byte keys. */
+    uint8_t key[16 + 32 + 32];
+    uint32_t len = 0;
+    uint64_t timeout = 0;
+    int32_t ret = HITLS_CFG_GetSessionTicketKey(shared, key, sizeof(key), &len);
+    if (ret == HITLS_SUCCESS) {
+        ret = HITLS_CFG_SetSessionTicketKey(config, key, len);
+    }
+    BSL_SAL_CleanseData(key, sizeof(key));
+    if (ret == HITLS_SUCCESS) {
+        ret = HITLS_CFG_GetSessionTimeout(shared, &timeout);
+    }
+    if (ret == HITLS_SUCCESS) {
+        ret = HITLS_CFG_SetSessionTimeout(config, timeout);
+    }
+    HITLS_Ctx *ctx = ret == HITLS_SUCCESS ? HITLS_New(config) : NULL;
+    HITLS_CFG_FreeConfig(config);
+    if (ret != HITLS_SUCCESS) {
+        CheckRet(env, "server ticket configuration", ret);
+    }
+    return ctx;
 }
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configFree(JNIEnv *env, jclass cls, jlong config)
@@ -1276,18 +1566,6 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configFree(JNIEn
     if (config != 0) {
         HITLS_CFG_FreeConfig((HITLS_Config *)(uintptr_t)config);
     }
-}
-
-JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSessionCacheSize(JNIEnv *env, jclass cls,
-    jlong config, jint size)
-{
-    (void)cls;
-    if (config == 0 || size < 0) {
-        ThrowByName(env, "java/lang/IllegalArgumentException", "invalid session cache size");
-        return;
-    }
-    CheckRet(env, "HITLS_CFG_SetSessionCacheSize",
-        HITLS_CFG_SetSessionCacheSize((HITLS_Config *)(uintptr_t)config, (uint32_t)size));
 }
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSessionTimeout(JNIEnv *env, jclass cls,
@@ -1300,31 +1578,6 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSession
     }
     CheckRet(env, "HITLS_CFG_SetSessionTimeout",
         HITLS_CFG_SetSessionTimeout((HITLS_Config *)(uintptr_t)config, (uint64_t)seconds));
-}
-
-JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configRemoveSession(JNIEnv *env, jclass cls,
-    jlong config, jbyteArray sessionId)
-{
-    (void)cls;
-    if (config == 0 || sessionId == NULL) {
-        return;
-    }
-    jsize length = (*env)->GetArrayLength(env, sessionId);
-    if (length <= 0 || length > (jsize)HITLS_SESSION_ID_MAX_SIZE) {
-        return;
-    }
-    jbyte *id = (*env)->GetByteArrayElements(env, sessionId, NULL);
-    if (id == NULL) {
-        return;
-    }
-    HITLS_Session *session = HITLS_SESS_New();
-    if (session != NULL) {
-        if (HITLS_SESS_SetSessionId(session, (uint8_t *)id, (uint32_t)length) == HITLS_SUCCESS) {
-            (void)HITLS_CFG_RemoveSession((HITLS_Config *)(uintptr_t)config, session);
-        }
-        HITLS_SESS_Free(session);
-    }
-    (*env)->ReleaseByteArrayElements(env, sessionId, id, JNI_ABORT);
 }
 
 /* ---- connection setup ------------------------------------------------------------------- */
@@ -1363,7 +1616,7 @@ static void ConnDestroy(JNIEnv *env, TlsConn *conn)
 }
 
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew(JNIEnv *env, jclass cls, jlong configHandle,
-    jboolean client, jboolean dtls)
+    jboolean client, jboolean dtls, jboolean enable13)
 {
     (void)cls;
     HITLS_Config *config = (HITLS_Config *)(uintptr_t)configHandle;
@@ -1381,11 +1634,13 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew(JNIEnv 
     conn->alertSent = ALERT_NONE;
     conn->alertReceived = ALERT_NONE;
 
-    conn->ctx = HITLS_New(config);
+    conn->ctx = (!conn->isClient && enable13) ? NewServerConnection(env, config, conn->isDtls) : HITLS_New(config);
     if (conn->ctx == NULL) {
         int32_t err = BSL_ERR_PeekLastError();
         ConnDestroy(env, conn);
-        ThrowHitlsError(env, NULL, "HITLS_New", err, false);
+        if (!(*env)->ExceptionCheck(env)) {
+            ThrowHitlsError(env, NULL, "HITLS_New", err, false);
+        }
         return 0;
     }
 
@@ -1408,6 +1663,9 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew(JNIEnv 
     }
     if (ret == HITLS_SUCCESS) {
         ret = HITLS_SetInfoCb(conn->ctx, InfoCallback);
+    }
+    if (ret == HITLS_SUCCESS) {
+        ret = HITLS_SetMsgCb(conn->ctx, MessageCallback);
     }
     if (ret == HITLS_SUCCESS && !conn->isClient) {
         /* Without this a server silently skips every DHE cipher suite for lack of DH parameters. */
@@ -1568,6 +1826,52 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetNamedGrou
     CheckRet(env, "HITLS_SetGroupList", ret);
 }
 
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetSignatureSchemes(JNIEnv *env, jclass cls,
+    jlong handle, jobjectArray schemes)
+{
+    (void)cls;
+    TlsConn *conn = ConnFromHandle(env, handle);
+    if (conn == NULL) {
+        return;
+    }
+    jsize count = schemes == NULL ? 0 : (*env)->GetArrayLength(env, schemes);
+    if (count <= 0 || count > MAX_SIGNATURE_SCHEMES) {
+        ThrowByName(env, "java/lang/IllegalArgumentException", "invalid signature scheme list");
+        return;
+    }
+    const HITLS_Config *config = HITLS_GetConfig(conn->ctx);
+    uint16_t ids[MAX_SIGNATURE_SCHEMES];
+    uint16_t used = 0;
+    for (jsize i = 0; i < count; i++) {
+        jstring scheme = (jstring)(*env)->GetObjectArrayElement(env, schemes, i);
+        if (scheme == NULL) {
+            ThrowByName(env, "java/lang/IllegalArgumentException", "null signature scheme");
+            return;
+        }
+        const char *name = (*env)->GetStringUTFChars(env, scheme, NULL);
+        if (name == NULL) {
+            (*env)->DeleteLocalRef(env, scheme);
+            return;
+        }
+        int32_t ret = HITLS_CFG_GetSignatureSchemeId(config, name, &ids[used]);
+        (*env)->ReleaseStringUTFChars(env, scheme, name);
+        (*env)->DeleteLocalRef(env, scheme);
+        if (ret == HITLS_SUCCESS) {
+            used++;
+        } else if (ret == HITLS_CONFIG_UNSUPPORT_SIGNATURE_ALGORITHM) {
+            BSL_ERR_ClearError();
+        } else {
+            CheckRet(env, "HITLS_CFG_GetSignatureSchemeId", ret);
+            return;
+        }
+    }
+    if (used == 0) {
+        ThrowSsl(env, true, "No supported signature scheme permitted by AlgorithmConstraints");
+        return;
+    }
+    CheckRet(env, "HITLS_SetSigalgsList", HITLS_SetSigalgsList(conn->ctx, ids, used));
+}
+
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetServerName(JNIEnv *env, jclass cls,
     jlong handle, jbyteArray hostName)
 {
@@ -1636,6 +1940,21 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetSer
     return result;
 }
 
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetMaxSendFragment(JNIEnv *env, jclass cls,
+    jlong handle, jint length)
+{
+    (void)cls;
+    TlsConn *conn = ConnFromHandle(env, handle);
+    if (conn == NULL) {
+        return;
+    }
+    if (length <= 0 || length > UINT16_MAX) {
+        ThrowByName(env, "java/lang/IllegalArgumentException", "invalid TLS fragment size");
+        return;
+    }
+    CheckRet(env, "HITLS_SetMaxSendFragment", HITLS_SetMaxSendFragment(conn->ctx, (uint16_t)length));
+}
+
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetMtu(JNIEnv *env, jclass cls, jlong handle,
     jint mtu)
 {
@@ -1656,6 +1975,27 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetMtu(JNIEn
         conn->mtu = (uint32_t)mtu;
     }
     CheckRet(env, "HITLS_SetMtu", ret);
+}
+
+/* A zero timeout also prevents the stack from retrying during a handshake read. */
+static uint32_t NoDtlsTimeout(HITLS_Ctx *ctx, uint32_t us)
+{
+    (void)ctx;
+    (void)us;
+    return 0;
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connDisableRetransmissions(JNIEnv *env, jclass cls,
+    jlong handle)
+{
+    (void)cls;
+    TlsConn *conn = ConnFromHandle(env, handle);
+    if (conn == NULL || !conn->isDtls) {
+        return;
+    }
+    int32_t ret = HITLS_SetDtlsTimerCb(conn->ctx, NoDtlsTimeout);
+    CheckRet(env, "HITLS_SetDtlsTimerCb", ret);
+    conn->retransmissionsDisabled = (ret == HITLS_SUCCESS);
 }
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetPeerAddress(JNIEnv *env, jclass cls,
@@ -1941,6 +2281,15 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_TlsNative_connDtlsHand
     return JNI_FALSE;
 }
 
+static uint32_t TlsRecordLength(const uint8_t *data, uint32_t available)
+{
+    if (available < TLS_RECORD_HEADER_LEN) {
+        return 0;
+    }
+    uint32_t len = TLS_RECORD_HEADER_LEN + ReadUint16(data + 3);
+    return len <= available ? len : 0;
+}
+
 JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connPendingOutbound(JNIEnv *env, jclass cls,
     jlong handle)
 {
@@ -1952,7 +2301,7 @@ JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connPendingOutbo
     if (conn->isDtls) {
         return conn->dgramHead == NULL ? 0 : (jint)conn->dgramHead->len;
     }
-    return (jint)conn->outLen;
+    return conn->outLen == 0 ? 0 : (jint)TlsRecordLength(conn->out + conn->outOff, conn->outLen);
 }
 
 JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connDrainOutbound(JNIEnv *env, jclass cls,
@@ -1979,11 +2328,22 @@ JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connDrainOutboun
         data = conn->dgramHead->data;
         len = conn->dgramHead->len;
     } else {
+        if (conn->outLen == 0) {
+            return 0;
+        }
         data = conn->out + conn->outOff;
-        len = conn->outLen < (uint32_t)dstLen ? conn->outLen : (uint32_t)dstLen;
-    }
-    if (len == 0) {
-        return 0;
+        uint32_t limit = conn->outLen < (uint32_t)dstLen ? conn->outLen : (uint32_t)dstLen;
+        len = 0;
+        while (len < limit) {
+            uint32_t record = TlsRecordLength(data + len, limit - len);
+            if (record == 0) {
+                break;
+            }
+            len += record;
+        }
+        if (len == 0) {
+            return -1;
+        }
     }
     if (dstArray != NULL) {
         (*env)->SetByteArrayRegion(env, dstArray, dstOff, (jsize)len, (const jbyte *)data);
@@ -2225,22 +2585,6 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_TlsNative_connIsSessio
     return reused ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetShutdownState(JNIEnv *env, jclass cls,
-    jlong handle)
-{
-    (void)cls;
-    TlsConn *conn = ConnFromHandle(env, handle);
-    if (conn == NULL) {
-        return 0;
-    }
-    uint32_t mode = 0;
-    if (HITLS_GetShutdownState(conn->ctx, &mode) != HITLS_SUCCESS) {
-        BSL_ERR_ClearError();
-        return 0;
-    }
-    return (jint)mode;
-}
-
 JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetMaxWriteSize(JNIEnv *env, jclass cls,
     jlong handle)
 {
@@ -2258,6 +2602,13 @@ JNIEXPORT jint JNICALL Java_org_openhitls_crypto_core_TlsNative_connGetMaxWriteS
 }
 
 /* ---- sessions --------------------------------------------------------------------------- */
+
+JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_sessionDup(JNIEnv *env, jclass cls, jlong session)
+{
+    (void)env;
+    (void)cls;
+    return (jlong)(uintptr_t)HITLS_SESS_Dup((HITLS_Session *)(uintptr_t)session);
+}
 
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_sessionFree(JNIEnv *env, jclass cls, jlong session)
 {

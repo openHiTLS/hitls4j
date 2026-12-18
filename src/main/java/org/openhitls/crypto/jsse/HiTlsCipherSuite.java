@@ -193,10 +193,14 @@ final class HiTlsCipherSuite {
         if (names == null) {
             throw new IllegalArgumentException("Cipher suites must not be null");
         }
+        DisabledAlgorithms.Parsed policy = DisabledAlgorithms.currentParsed();
         String[] copy = names.clone();
         for (String name : copy) {
             if (name == null || !BY_NAME.containsKey(name)) {
                 throw new IllegalArgumentException("Unsupported cipher suite: " + name);
+            }
+            if (policy.disablesSuite(name)) {
+                throw new IllegalArgumentException("Cipher suite disabled by jdk.tls.disabledAlgorithms: " + name);
             }
         }
         return copy;
