@@ -36,6 +36,8 @@ public class SymmetricCipherImpl extends NativeResource {
     private String cipherMode;
 
     private int tagLength;
+    private final boolean aesXts;
+    private boolean xtsProcessed;
 
     public SymmetricCipherImpl(String algorithm, String cipherMode,byte[] key, byte[] iv, int mode) {
         this(algorithm, cipherMode, key, iv, mode, PADDING_NONE);
@@ -44,6 +46,7 @@ public class SymmetricCipherImpl extends NativeResource {
     public SymmetricCipherImpl(String algorithm, String cipherMode, byte[] key, byte[] iv, int mode, int padding) {
         super(initContext(algorithm, cipherMode, key, iv, mode, padding), CryptoNative::symmetricCipherFree);
         this.cipherMode = cipherMode;
+        this.aesXts = "AES".equals(algorithm) && "XTS".equals(cipherMode);
     }
 
     private static long initContext(String algorithm, String cipherMode, byte[] key, byte[] iv, int mode, int padding) {
@@ -52,6 +55,14 @@ public class SymmetricCipherImpl extends NativeResource {
         }
         if (padding < PADDING_NONE || padding > PADDING_PKCS7) {
             throw new IllegalArgumentException("Invalid padding mode");
+        }
+        if ("AES".equals(algorithm) && "XTS".equals(cipherMode)) {
+            if (key == null || (key.length != 32 && key.length != 64)) {
+                throw new IllegalArgumentException("AES-XTS key must be 32 or 64 bytes");
+            }
+            if (iv == null || iv.length != 16 || padding != PADDING_NONE) {
+                throw new IllegalArgumentException("AES-XTS requires a 16-byte tweak and no padding");
+            }
         }
         // XTS mode requires a double-length key (32 bytes)
         if ("SM4".equals(algorithm)) {
@@ -94,11 +105,22 @@ public class SymmetricCipherImpl extends NativeResource {
         if (inputLen > Integer.MAX_VALUE - 16) {
             throw new IllegalArgumentException("Input length is too large");
         }
+        if (aesXts) {
+            if (xtsProcessed) {
+                throw new IllegalStateException("AES-XTS requires a new context for each data unit");
+            }
+            if (inputLen < 16 || inputLen > 16 * 1024 * 1024) {
+                throw new IllegalArgumentException("AES-XTS data unit must contain 16 to 16777216 bytes");
+            }
+        }
         
         // Allocate output buffer for encrypted data
         byte[] output = new byte[inputLen + 16]; // Allow for padding
         int[] outLen = new int[1];
         CryptoNative.symmetricCipherUpdate(nativeContext, input, inputOffset, inputLen, output, 0, outLen);
+        if (aesXts) {
+            xtsProcessed = true;
+        }
         return Arrays.copyOf(output, outLen[0]); // Return only the actual encrypted data
     }
 

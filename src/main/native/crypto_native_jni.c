@@ -48,6 +48,7 @@ static const char* ILLEGAL_STATE_EXCEPTION = "java/lang/IllegalStateException";
 static const char* ILLEGAL_ARGUMENT_EXCEPTION = "java/lang/IllegalArgumentException";
 static const char* SIGNATURE_EXCEPTION = "java/security/SignatureException";
 static const char* OUT_OF_MEMORY_ERROR = "java/lang/OutOfMemoryError";
+static int getHashAlgorithmId(JNIEnv *env, const char *algorithm);
 
 static void *StdMalloc(uint32_t len) {
     return malloc((size_t)len);
@@ -768,6 +769,233 @@ CLEANUP:
     releaseByteArrayRef(env, &saltRef, false);
     releaseByteArrayRef(env, &passwordRef, true);
     return result;
+}
+
+typedef struct {
+    CRYPT_Data input;
+    bool consumed;
+} VectorDrbgSeed;
+
+static int32_t consumeVectorDrbgSeed(VectorDrbgSeed *seed, CRYPT_Data *entropy, CRYPT_Range *range) {
+    if (seed == NULL || entropy == NULL || range == NULL || seed->consumed ||
+        seed->input.data == NULL || seed->input.len < range->min || seed->input.len > range->max) {
+        return CRYPT_INVALID_ARG;
+    }
+    *entropy = seed->input;
+    seed->consumed = true;
+    return CRYPT_SUCCESS;
+}
+
+typedef struct {
+    VectorDrbgSeed entropy;
+    VectorDrbgSeed nonce;
+} VectorDrbgSeedContext;
+
+static int32_t vectorDrbgEntropy(void *context, CRYPT_Data *entropy, uint32_t strength, CRYPT_Range *range) {
+    (void)strength;
+    VectorDrbgSeedContext *seed = context;
+    return consumeVectorDrbgSeed(seed == NULL ? NULL : &seed->entropy, entropy, range);
+}
+
+static int32_t vectorDrbgNonce(void *context, CRYPT_Data *nonce, uint32_t strength, CRYPT_Range *range) {
+    (void)strength;
+    VectorDrbgSeedContext *seed = context;
+    return consumeVectorDrbgSeed(seed == NULL ? NULL : &seed->nonce, nonce, range);
+}
+
+static jbyteArray executeDrbgOperations(JNIEnv *env, CRYPT_EAL_RndCtx *ctx, VectorDrbgSeed *seed,
+    jobjectArray operationEntropy, jobjectArray additionalInputs, jbooleanArray reseedOperations,
+    jboolean predictionResistance, bool noDf, uint32_t seedLength, uint8_t *output, uint32_t outputLength) {
+    JByteArrayRef opEntropyRef = {0}, adinRef = {0};
+    jbyteArray opEntropy = NULL, adin = NULL, result = NULL;
+    bool generated = false;
+    jsize count = (*env)->GetArrayLength(env, reseedOperations);
+    int32_t ret = CRYPT_SUCCESS;
+    for (jsize i = 0; i < count; i++) {
+        jboolean reseed = JNI_FALSE;
+        (*env)->GetBooleanArrayRegion(env, reseedOperations, i, 1, &reseed);
+        if ((*env)->ExceptionCheck(env)) goto CLEANUP;
+        opEntropy = (jbyteArray)(*env)->GetObjectArrayElement(env, operationEntropy, i);
+        if ((*env)->ExceptionCheck(env)) goto CLEANUP;
+        adin = (jbyteArray)(*env)->GetObjectArrayElement(env, additionalInputs, i);
+        if ((*env)->ExceptionCheck(env)) goto CLEANUP;
+        if (!getByteArrayRef(env, opEntropy, &opEntropyRef, "Operation entropy is required", true) ||
+            !getByteArrayRef(env, adin, &adinRef, "Additional input is required", true)) goto CLEANUP;
+        bool needsEntropy = reseed || predictionResistance;
+        bool valid;
+        if (noDf) {
+            valid = opEntropyRef.len == (needsEntropy ? seedLength : 0) && adinRef.len <= seedLength;
+        } else {
+            valid = needsEntropy ? opEntropyRef.len >= seedLength : opEntropyRef.len == 0;
+        }
+        if (!valid) {
+            throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, noDf ?
+                "Invalid operation entropy or additional input length" :
+                "GM DRBG operation entropy does not match its use");
+            goto CLEANUP;
+        }
+        seed->input = (CRYPT_Data){(uint8_t *)opEntropyRef.bytes, opEntropyRef.len};
+        seed->consumed = false;
+        if (needsEntropy) {
+            ret = CRYPT_EAL_DrbgSeedWithAdin(ctx, (uint8_t *)adinRef.bytes, adinRef.len);
+            if (ret != CRYPT_SUCCESS || !seed->consumed) goto FAILURE;
+        }
+        if (!reseed) {
+            // Prediction resistance consumes additional input during reseed, exactly once.
+            ret = CRYPT_EAL_DrbgbytesWithAdin(ctx, output, outputLength,
+                predictionResistance ? NULL : (uint8_t *)adinRef.bytes,
+                predictionResistance ? 0 : adinRef.len);
+            if (ret != CRYPT_SUCCESS || (!needsEntropy && seed->consumed)) goto FAILURE;
+            generated = true;
+        }
+        seed->input = (CRYPT_Data){0};
+        releaseByteArrayRef(env, &opEntropyRef, true);
+        releaseByteArrayRef(env, &adinRef, true);
+        (*env)->DeleteLocalRef(env, opEntropy);
+        (*env)->DeleteLocalRef(env, adin);
+        opEntropy = NULL;
+        adin = NULL;
+    }
+    if (!generated) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "DRBG vector contains no generate operation");
+        goto CLEANUP;
+    }
+    result = newByteArrayFromData(env, output, outputLength);
+    goto CLEANUP;
+FAILURE:
+    throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, noDf ?
+        "Vector CTR DRBG NoDF failed or entropy was not consumed" :
+        "GM DRBG vector evaluation failed or seed was not consumed", ret);
+CLEANUP:
+    seed->input = (CRYPT_Data){0};
+    releaseByteArrayRef(env, &opEntropyRef, true);
+    releaseByteArrayRef(env, &adinRef, true);
+    if (opEntropy != NULL) (*env)->DeleteLocalRef(env, opEntropy);
+    if (adin != NULL) (*env)->DeleteLocalRef(env, adin);
+    return result;
+}
+
+static jbyteArray evaluateVectorDrbg
+  (JNIEnv *env, CRYPT_RAND_AlgId id, uint32_t seedLength, jbyteArray entropy, jbyteArray nonce, jbyteArray personalization,
+   jobjectArray operationEntropy, jobjectArray additionalInputs, jbooleanArray reseedOperations,
+   jboolean predictionResistance, jint outputLength) {
+    bool noDf = id == CRYPT_RAND_AES128_CTR || id == CRYPT_RAND_AES192_CTR || id == CRYPT_RAND_AES256_CTR;
+    jint maxOutput = noDf ? 65536 : (id == CRYPT_RAND_SM4_CTR_DF ? 16 : 32);
+    if (entropy == NULL || (!noDf && nonce == NULL) || personalization == NULL || operationEntropy == NULL ||
+        additionalInputs == NULL || reseedOperations == NULL || outputLength <= 0 || outputLength > maxOutput) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, noDf ?
+            "Invalid CTR DRBG NoDF parameters" : "Invalid GM DRBG parameters or per-Generate output length");
+        return NULL;
+    }
+    jsize entropyLength = (*env)->GetArrayLength(env, entropy);
+    bool validSeed;
+    if (noDf) {
+        validSeed = entropyLength == (jsize)seedLength &&
+            (*env)->GetArrayLength(env, personalization) <= (jsize)seedLength;
+    } else {
+        validSeed = entropyLength >= (jsize)seedLength && (*env)->GetArrayLength(env, nonce) >= 16;
+    }
+    jsize count = (*env)->GetArrayLength(env, reseedOperations);
+    if (count == 0 || count != (*env)->GetArrayLength(env, operationEntropy) ||
+        count != (*env)->GetArrayLength(env, additionalInputs) || !validSeed) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, noDf ?
+            "Invalid NoDF seed length or operation arrays" : "Invalid GM DRBG seed lengths or operation arrays");
+        return NULL;
+    }
+    JByteArrayRef entropyRef = {0}, nonceRef = {0}, persoRef = {0};
+    jbyteArray result = NULL;
+    CRYPT_EAL_RndCtx *ctx = NULL;
+    uint8_t gmOutput[32] = {0};
+    uint8_t *output = gmOutput;
+    int32_t ret = CRYPT_SUCCESS;
+    VectorDrbgSeedContext seed = {0};
+    if (!getByteArrayRef(env, entropy, &entropyRef, noDf ? "Cannot access entropy" : "Entropy is required", true) ||
+        !getByteArrayRef(env, nonce, &nonceRef, "Nonce is required", !noDf) ||
+        !getByteArrayRef(env, personalization, &persoRef,
+            noDf ? "Cannot access personalization" : "Personalization is required", true)) goto CLEANUP;
+    seed.entropy.input = (CRYPT_Data){(uint8_t *)entropyRef.bytes, entropyRef.len};
+    seed.nonce.input = (CRYPT_Data){(uint8_t *)nonceRef.bytes, nonceRef.len};
+    BSL_Param nonceParam = BSL_PARAM_END;
+    if (!noDf) {
+        nonceParam = (BSL_Param){CRYPT_PARAM_RAND_SEED_GETNONCE, BSL_PARAM_TYPE_FUNC_PTR, vectorDrbgNonce, 0, 0};
+    }
+    BSL_Param params[] = {
+        {CRYPT_PARAM_RAND_SEEDCTX, BSL_PARAM_TYPE_CTX_PTR, &seed, 0, 0},
+        {CRYPT_PARAM_RAND_SEED_GETENTROPY, BSL_PARAM_TYPE_FUNC_PTR, vectorDrbgEntropy, 0, 0},
+        nonceParam, BSL_PARAM_END
+    };
+    ctx = CRYPT_EAL_ProviderDrbgNewCtx(g_libCtx, id, g_providerAttr, params);
+    if (ctx == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, noDf ?
+            "Cannot create vector CTR DRBG NoDF" : "GM DRBG requires DRBG_GM and the matching hash/cipher support");
+        goto CLEANUP;
+    }
+    if (!noDf) {
+        uint64_t reseedTime = 0;
+        ret = CRYPT_EAL_DrbgCtrl(ctx, CRYPT_CTRL_SET_RESEED_TIME, &reseedTime, sizeof(reseedTime));
+        if (ret != CRYPT_SUCCESS) goto FAILURE;
+    }
+    ret = CRYPT_EAL_DrbgInstantiate(ctx, (uint8_t *)persoRef.bytes, persoRef.len);
+    if (ret != CRYPT_SUCCESS || !seed.entropy.consumed || (!noDf && !seed.nonce.consumed)) goto FAILURE;
+    if (noDf) {
+        output = malloc((size_t)outputLength);
+        if (output == NULL) {
+            throwException(env, OUT_OF_MEMORY_ERROR, "Cannot allocate DRBG output");
+            goto CLEANUP;
+        }
+    }
+    result = executeDrbgOperations(env, ctx, &seed.entropy, operationEntropy, additionalInputs,
+        reseedOperations, predictionResistance, noDf, seedLength, output, (uint32_t)outputLength);
+    goto CLEANUP;
+FAILURE:
+    throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, noDf ?
+        "Vector CTR DRBG NoDF failed or entropy was not consumed" :
+        "GM DRBG vector evaluation failed or seed was not consumed", ret);
+CLEANUP:
+    CRYPT_EAL_DrbgDeinit(ctx);
+    if (output == gmOutput) {
+        BSL_SAL_CleanseData(gmOutput, sizeof(gmOutput));
+    } else {
+        secureZeroFree(output, (size_t)outputLength);
+    }
+    releaseByteArrayRef(env, &persoRef, true);
+    releaseByteArrayRef(env, &nonceRef, true);
+    releaseByteArrayRef(env, &entropyRef, true);
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_sm3Drbg
+  (JNIEnv *env, jclass cls, jbyteArray entropy, jbyteArray nonce, jbyteArray personalization,
+   jobjectArray operationEntropy, jobjectArray additionalInputs, jbooleanArray reseedOperations,
+   jboolean predictionResistance, jint outputLength) {
+    (void)cls;
+    return evaluateVectorDrbg(env, CRYPT_RAND_SM3, 32, entropy, nonce, personalization, operationEntropy,
+        additionalInputs, reseedOperations, predictionResistance, outputLength);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_sm4CtrDrbgDf
+  (JNIEnv *env, jclass cls, jbyteArray entropy, jbyteArray nonce, jbyteArray personalization,
+   jobjectArray operationEntropy, jobjectArray additionalInputs, jbooleanArray reseedOperations,
+   jboolean predictionResistance, jint outputLength) {
+    (void)cls;
+    return evaluateVectorDrbg(env, CRYPT_RAND_SM4_CTR_DF, 32, entropy, nonce, personalization, operationEntropy,
+        additionalInputs, reseedOperations, predictionResistance, outputLength);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_ctrDrbgNoDf
+  (JNIEnv *env, jclass cls, jint keyBits, jbyteArray entropy, jbyteArray personalization,
+   jobjectArray operationEntropy, jobjectArray additionalInputs, jbooleanArray reseedOperations,
+   jboolean predictionResistance, jint outputLength) {
+    (void)cls;
+    if (keyBits != 128 && keyBits != 192 && keyBits != 256) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Invalid CTR DRBG NoDF parameters");
+        return NULL;
+    }
+    uint32_t seedLength = (uint32_t)keyBits / 8 + 16;
+    CRYPT_RAND_AlgId id = keyBits == 128 ? CRYPT_RAND_AES128_CTR :
+        (keyBits == 192 ? CRYPT_RAND_AES192_CTR : CRYPT_RAND_AES256_CTR);
+    return evaluateVectorDrbg(env, id, seedLength, entropy, NULL, personalization, operationEntropy,
+        additionalInputs, reseedOperations, predictionResistance, outputLength);
 }
 
 static bool getDrbgAlgorithm(const char *algorithm, CRYPT_RAND_AlgId *algorithmId) {
@@ -1691,7 +1919,13 @@ static CRYPT_CIPHER_AlgId getAesModeId(JNIEnv *env, jstring mode, jint keySize) 
         return algId;
     }
 
-    if (strcmp(modeStr, "ECB") == 0) {
+    if (strcmp(modeStr, "XTS") == 0) {
+        if (keySize == 256) {
+            algId = CRYPT_CIPHER_AES128_XTS;
+        } else if (keySize == 512) {
+            algId = CRYPT_CIPHER_AES256_XTS;
+        }
+    } else if (strcmp(modeStr, "ECB") == 0) {
         switch (keySize) {
             case 128:
                 algId = CRYPT_CIPHER_AES128_ECB;
@@ -1972,6 +2206,119 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_symmetr
     }
     free(outBuf);
     return finalBlock;
+}
+
+static int domainHashId(JNIEnv *env, jstring name) {
+    if (name == NULL) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "DSA hash is required");
+        return -1;
+    }
+    const char *text = (*env)->GetStringUTFChars(env, name, NULL);
+    if (text == NULL) return -1;
+    int id = getHashAlgorithmId(env, text);
+    (*env)->ReleaseStringUTFChars(env, name, text);
+    return id;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_dsaDomainGenerate
+  (JNIEnv *env, jclass cls, jint l, jint n, jstring hash, jint index, jint seedLength) {
+    (void)cls;
+    int32_t alg = domainHashId(env, hash), gIndex = index;
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (!((l == 1024 && n == 160) || (l == 2048 && (n == 224 || n == 256)) || (l == 3072 && n == 256)) ||
+        index < -1 || index > 255 || seedLength < n / 8 || seedLength > 256) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Invalid DSA domain generation parameters");
+        return NULL;
+    }
+    uint32_t pBits = l, qBits = n, seedLen = seedLength, counter = 0;
+    uint64_t h = 0;
+    uint8_t seed[256] = {0}, p[384] = {0}, q[64] = {0}, g[384] = {0};
+    BSL_Param params[] = {
+        {CRYPT_PARAM_DSA_ALGID, BSL_PARAM_TYPE_INT32, &alg, sizeof(alg), 0},
+        {CRYPT_PARAM_DSA_PBITS, BSL_PARAM_TYPE_UINT32, &pBits, sizeof(pBits), 0},
+        {CRYPT_PARAM_DSA_QBITS, BSL_PARAM_TYPE_UINT32, &qBits, sizeof(qBits), 0},
+        {CRYPT_PARAM_DSA_GINDEX, BSL_PARAM_TYPE_INT32, &gIndex, sizeof(gIndex), 0},
+        {CRYPT_PARAM_DSA_SEEDLEN, BSL_PARAM_TYPE_UINT32, &seedLen, sizeof(seedLen), 0},
+        {CRYPT_PARAM_DSA_SEED, BSL_PARAM_TYPE_OCTETS, seed, seedLen, 0},
+        {CRYPT_PARAM_DSA_COUNTER, BSL_PARAM_TYPE_UINT32, &counter, sizeof(counter), 0},
+        {CRYPT_PARAM_DSA_H, BSL_PARAM_TYPE_UINT64, &h, sizeof(h), 0}, BSL_PARAM_END
+    };
+    CRYPT_EAL_PkeyCtx *ctx = CRYPT_EAL_ProviderPkeyNewCtx(g_libCtx, CRYPT_PKEY_DSA,
+        CRYPT_EAL_PKEY_UNKNOWN_OPERATE, g_providerAttr);
+    if (ctx == NULL) {throwException(env, ILLEGAL_STATE_EXCEPTION, "Cannot create DSA context"); return NULL;}
+    int32_t ret = CRYPT_EAL_PkeyCtrl(ctx, CRYPT_CTRL_GEN_PARA, params, 0);
+    if (ret == CRYPT_SUCCESS && (params[5].useLen != seedLen || params[6].useLen != sizeof(counter) ||
+        params[7].useLen != sizeof(h))) ret = CRYPT_EAL_ALG_NOT_SUPPORT;
+    CRYPT_EAL_PkeyPara para = {0};
+    para.id = CRYPT_PKEY_DSA;
+    para.para.dsaPara = (CRYPT_DsaPara){p, q, g, sizeof(p), sizeof(q), sizeof(g)};
+    if (ret == CRYPT_SUCCESS) ret = CRYPT_EAL_PkeyGetPara(ctx, &para);
+    CRYPT_EAL_PkeyFreeCtx(ctx);
+    if (ret == CRYPT_DSA_PARA_ERROR) {
+        throwExceptionWithError(env, ILLEGAL_ARGUMENT_EXCEPTION, "Invalid DSA domain generation parameters", ret);
+        return NULL;
+    }
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "DSA domain generation failed", ret);
+        return NULL;
+    }
+    uint8_t countBytes[4], hBytes[8];
+    for (int i = 0; i < 4; i++) countBytes[i] = (uint8_t)(counter >> (24 - 8 * i));
+    for (int i = 0; i < 8; i++) hBytes[i] = (uint8_t)(h >> (56 - 8 * i));
+    jobjectArray result = newByteArrayObjectArray(env, 6);
+    if (result == NULL) return NULL;
+    uint8_t *values[] = {p, q, g, seed, countBytes, hBytes};
+    uint32_t lengths[] = {para.para.dsaPara.pLen, para.para.dsaPara.qLen, para.para.dsaPara.gLen, seedLen, 4, 8};
+    for (int i = 0; i < 6; i++) {
+        jbyteArray part = newByteArrayFromData(env, values[i], lengths[i]);
+        if (part == NULL) return NULL;
+        (*env)->SetObjectArrayElement(env, result, i, part);
+        (*env)->DeleteLocalRef(env, part);
+        if ((*env)->ExceptionCheck(env)) return NULL;
+    }
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_CryptoNative_dsaDomainVerify
+  (JNIEnv *env, jclass cls, jstring hash, jbyteArray p, jbyteArray q, jbyteArray g,
+   jbyteArray seed, jint counter, jint index, jboolean verifyPq) {
+    (void)cls;
+    int32_t alg = domainHashId(env, hash), gIndex = index;
+    if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    if (counter < 0 || index < -1 || index > 255) return JNI_FALSE;
+    JByteArrayRef refs[4] = {{0}};
+    jbyteArray arrays[] = {p, q, g, seed};
+    CRYPT_EAL_PkeyCtx *ctx = NULL;
+    jboolean result = JNI_FALSE;
+    for (int i = 0; i < 4; i++) {
+        if (!getByteArrayRef(env, arrays[i], &refs[i], "DSA domain input is required", true)) goto CLEANUP;
+    }
+    uint32_t count = counter;
+    BSL_Param algParam = {CRYPT_PARAM_DSA_ALGID, BSL_PARAM_TYPE_INT32, &alg, sizeof(alg), 0};
+    BSL_Param pParam = {CRYPT_PARAM_DSA_P, BSL_PARAM_TYPE_OCTETS, refs[0].bytes, refs[0].len, 0};
+    BSL_Param qParam = {CRYPT_PARAM_DSA_Q, BSL_PARAM_TYPE_OCTETS, refs[1].bytes, refs[1].len, 0};
+    BSL_Param seedParam = {CRYPT_PARAM_DSA_SEED, BSL_PARAM_TYPE_OCTETS, refs[3].bytes, refs[3].len, 0};
+    BSL_Param pqParams[] = {
+        algParam, pParam, qParam, seedParam,
+        {CRYPT_PARAM_DSA_COUNTER, BSL_PARAM_TYPE_UINT32, &count, sizeof(count), 0}, BSL_PARAM_END
+    };
+    BSL_Param gParams[] = {
+        algParam, pParam, qParam, seedParam,
+        {CRYPT_PARAM_DSA_G, BSL_PARAM_TYPE_OCTETS, refs[2].bytes, refs[2].len, 0},
+        {CRYPT_PARAM_DSA_GINDEX, BSL_PARAM_TYPE_INT32, &gIndex, sizeof(gIndex), 0}, BSL_PARAM_END
+    };
+    ctx = CRYPT_EAL_ProviderPkeyNewCtx(g_libCtx, CRYPT_PKEY_DSA, CRYPT_EAL_PKEY_UNKNOWN_OPERATE, g_providerAttr);
+    if (ctx == NULL) {throwException(env, ILLEGAL_STATE_EXCEPTION, "Cannot create DSA verification context"); goto CLEANUP;}
+    int32_t ret = CRYPT_EAL_PkeyCtrl(ctx, CRYPT_CTRL_DSA_ACVP_VERIFY_PARAMS, verifyPq ? pqParams : gParams, 0);
+    if (ret == CRYPT_SUCCESS) result = JNI_TRUE;
+    else if (ret != CRYPT_DSA_PARA_ERROR && ret != CRYPT_DSA_ERR_KEY_PARA && ret != CRYPT_DSA_VERIFY_FAIL &&
+        ret != CRYPT_DSA_PARA_NOT_EQUAL && ret != CRYPT_BN_NOR_CHECK_PRIME && ret != CRYPT_INVALID_ARG) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "DSA domain verification failed", ret);
+    }
+CLEANUP:
+    CRYPT_EAL_PkeyFreeCtx(ctx);
+    for (int i = 0; i < 4; i++) releaseByteArrayRef(env, &refs[i], true);
+    return result;
 }
 
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_CryptoNative_dsaCreateContext
@@ -2693,6 +3040,58 @@ JNIEXPORT jbyteArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_rsaEnco
 
     jbyteArray result = newByteArrayFromData(env, encoded.data, encoded.dataLen);
     BSL_SAL_FREE(encoded.data);
+    return result;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_org_openhitls_crypto_core_CryptoNative_rsaGenerateWithAuxiliarySeeds
+  (JNIEnv *env, jclass cls, jint keyBits, jbyteArray exponent, jobjectArray seeds) {
+    if ((keyBits != 1024 && keyBits != 2048 && keyBits != 3072 && keyBits != 4096) ||
+        exponent == NULL || seeds == NULL || (*env)->GetArrayLength(env, seeds) != 6) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "RSA auxiliary generation requires six seeds and a supported key size");
+        return NULL;
+    }
+    JByteArrayRef refs[7] = {{0}};
+    jbyteArray arrays[6] = {0};
+    CRYPT_EAL_PkeyCtx *ctx = NULL;
+    jobjectArray result = NULL;
+    uint32_t bits = (uint32_t)keyBits;
+    if (!getByteArrayRef(env, exponent, &refs[0], "RSA exponent is required", true)) goto CLEANUP;
+    if (refs[0].len == 0 || refs[0].len > 8) {
+        throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Invalid RSA exponent length");
+        goto CLEANUP;
+    }
+    const int32_t ids[6] = {CRYPT_PARAM_RSA_XP, CRYPT_PARAM_RSA_XP1, CRYPT_PARAM_RSA_XP2,
+        CRYPT_PARAM_RSA_XQ, CRYPT_PARAM_RSA_XQ1, CRYPT_PARAM_RSA_XQ2};
+    BSL_Param params[9] = {
+        {CRYPT_PARAM_RSA_BITS, BSL_PARAM_TYPE_UINT32, &bits, sizeof(bits), 0},
+        {CRYPT_PARAM_RSA_E, BSL_PARAM_TYPE_OCTETS, refs[0].bytes, refs[0].len, 0},
+        BSL_PARAM_END
+    };
+    for (int i = 0; i < 6; i++) {
+        arrays[i] = (jbyteArray)(*env)->GetObjectArrayElement(env, seeds, i);
+        if ((*env)->ExceptionCheck(env) ||
+            !getByteArrayRef(env, arrays[i], &refs[i + 1], "RSA seed is required", true)) goto CLEANUP;
+        if (refs[i + 1].len == 0 || refs[i + 1].len > (uint32_t)keyBits / 16 + 1) {
+            throwException(env, ILLEGAL_ARGUMENT_EXCEPTION, "Invalid RSA seed length");
+            goto CLEANUP;
+        }
+        params[i + 2] = (BSL_Param){ids[i], BSL_PARAM_TYPE_OCTETS, refs[i + 1].bytes, refs[i + 1].len, 0};
+    }
+    ctx = CRYPT_EAL_ProviderPkeyNewCtx(g_libCtx, CRYPT_PKEY_RSA, CRYPT_EAL_PKEY_UNKNOWN_OPERATE, g_providerAttr);
+    if (ctx == NULL) {
+        throwException(env, ILLEGAL_STATE_EXCEPTION, "Cannot create RSA auxiliary generation context");
+        goto CLEANUP;
+    }
+    int32_t ret = CRYPT_EAL_PkeySetParaEx(ctx, params);
+    if (ret != CRYPT_SUCCESS) {
+        throwExceptionWithError(env, ILLEGAL_STATE_EXCEPTION, "Cannot set RSA auxiliary seeds", ret);
+        goto CLEANUP;
+    }
+    result = Java_org_openhitls_crypto_core_CryptoNative_rsaGenerateKeyPair(env, cls, (jlong)ctx);
+CLEANUP:
+    CRYPT_EAL_PkeyFreeCtx(ctx);
+    for (int i = 0; i < 7; i++) releaseByteArrayRef(env, &refs[i], true);
+    for (int i = 0; i < 6; i++) if (arrays[i] != NULL) (*env)->DeleteLocalRef(env, arrays[i]);
     return result;
 }
 

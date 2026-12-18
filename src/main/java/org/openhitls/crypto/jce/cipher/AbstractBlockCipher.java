@@ -278,7 +278,7 @@ public abstract class AbstractBlockCipher extends CipherSpi {
             }
         }
 
-        boolean resetAfterFinal = isStreamMode();
+        boolean resetAfterFinal = requiresResetAfterFinal();
         Throwable finalFailure = null;
         try {
             byte[] result;
@@ -362,7 +362,7 @@ public abstract class AbstractBlockCipher extends CipherSpi {
             throw e;
         } finally {
             if (resetAfterFinal) {
-                resetStreamCipherAfterFinal(finalFailure);
+                resetCipherAfterFinal(finalFailure);
             }
         }
     }
@@ -426,8 +426,9 @@ public abstract class AbstractBlockCipher extends CipherSpi {
         }
     }
 
-    private boolean isStreamMode() {
-        return mode.equals("CTR") || mode.equals("CFB") || mode.equals("OFB");
+    private boolean requiresResetAfterFinal() {
+        return mode.equals("CTR") || mode.equals("CFB") || mode.equals("OFB")
+                || (mode.equals("XTS") && "AES".equals(getAlgorithmName()));
     }
 
     private static boolean hasInput(byte[] input, int inputLen) {
@@ -449,10 +450,10 @@ public abstract class AbstractBlockCipher extends CipherSpi {
         }
     }
 
-    private void resetStreamCipherAfterFinal(Throwable finalFailure) {
+    private void resetCipherAfterFinal(Throwable finalFailure) {
         RuntimeException closeFailure;
         try {
-            closeFailure = resetStreamCipher();
+            closeFailure = resetCipher();
         } catch (RuntimeException resetFailure) {
             throwOrSuppress(resetFailure, finalFailure);
             return;
@@ -468,7 +469,7 @@ public abstract class AbstractBlockCipher extends CipherSpi {
         // Reset succeeded; do not replace a successful doFinal result with old-context close failure.
     }
 
-    private RuntimeException resetStreamCipher() {
+    private RuntimeException resetCipher() {
         int cipherMode = (opmode == Cipher.ENCRYPT_MODE) ? SymmetricCipherImpl.MODE_ENCRYPT : SymmetricCipherImpl.MODE_DECRYPT;
         SymmetricCipherImpl oldCipher = symmetricCipher;
         SymmetricCipherImpl newCipher;
