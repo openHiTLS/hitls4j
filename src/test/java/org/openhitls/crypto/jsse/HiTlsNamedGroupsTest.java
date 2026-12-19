@@ -83,6 +83,9 @@ public class HiTlsNamedGroupsTest extends BaseTest {
 
     private static void assumeSupported(String group, String protocol) {
         assumeTrue("openHiTLS has no " + group + " for " + protocol, supported(group, datagram(protocol)));
+        // A disabled group stays supported but cannot be enabled.
+        assumeTrue(group + " is ruled out by jdk.tls.disabledAlgorithms",
+            !DisabledAlgorithms.disabled(group));
     }
 
     private static boolean hasNamedGroupApi() {
@@ -392,7 +395,8 @@ public class HiTlsNamedGroupsTest extends BaseTest {
         SSLContext server = context("HITLS4J", false, TestPki.RSA);
         run("TLS 1.3 session", new EnginePair(engine(client, true, false, null),
             engine(server, false, false, null), false), TLS13);
-        if (supported("brainpoolP256r1", false)) {
+        if (supported("brainpoolP256r1", false)
+                && !DisabledAlgorithms.disabled("brainpoolP256r1")) {
             HelloTrace trace = run("groups without TLS 1.3", new EnginePair(
                 engine(client, true, false, "brainpoolP256r1"),
                 engine(server, false, false, "brainpoolP256r1"), false), TLS12);

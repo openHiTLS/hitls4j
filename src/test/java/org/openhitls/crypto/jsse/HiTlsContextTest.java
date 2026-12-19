@@ -90,6 +90,14 @@ public class HiTlsContextTest extends BaseTest {
             false);
     }
 
+    private static EnginePair pair(SSLContext client, SSLContext server, int port, String protocol) {
+        EnginePair pair = new EnginePair(client.createSSLEngine("localhost", port),
+            server.createSSLEngine("localhost", 50000 + port), protocol.startsWith("DTLS"));
+        pair.client.setEnabledProtocols(new String[] {protocol});
+        pair.server.setEnabledProtocols(new String[] {protocol});
+        return pair;
+    }
+
     private static List<String> ids(SSLSessionContext context) {
         List<String> ids = new ArrayList<>();
         for (Enumeration<byte[]> e = context.getIds(); e.hasMoreElements();) {
@@ -343,6 +351,9 @@ public class HiTlsContextTest extends BaseTest {
         PlatformApi.setMaximumPacketSize(parameters, 100);
         engine.setSSLParameters(parameters);
         assertEquals(208, PlatformApi.getMaximumPacketSize(engine.getSSLParameters()));
+        PlatformApi.setMaximumPacketSize(parameters, 0);
+        engine.setSSLParameters(parameters);
+        assertEquals(1472, PlatformApi.getMaximumPacketSize(engine.getSSLParameters()));
     }
 
     @Test(timeout = 60_000)
@@ -534,6 +545,304 @@ public class HiTlsContextTest extends BaseTest {
     }
 
     @Test
+    public void clientEvictionKeepsTheSamePeersInBothIndexes() throws Exception {
+        for (String protocol : new String[] {"TLSv1.2", "TLSv1.3"}) {
+            TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+            SSLContext client = TestPki.hitlsContext("TLS", null, trust.asArray());
+            SSLContext server = serverContext();
+            SSLSessionContext cache = client.getClientSessionContext();
+            cache.setSessionCacheSize(2);
+            SSLSession[] latest = new SSLSession[4];
+            for (int peer : new int[] {1, 2, 1, 3}) {
+                EnginePair connection = pair(client, server, 1000 + peer);
+                connection.client.setEnabledProtocols(new String[] {protocol});
+                connection.handshake();
+                latest[peer] = connection.client.getSession();
+                connection.close(connection.client);
+            }
+            assertEquals(3, trust.serverChecks.get());
+            assertSame(latest[1], cache.getSession(latest[1].getId()));
+            assertNull(cache.getSession(latest[2].getId()));
+            assertSame(latest[3], cache.getSession(latest[3].getId()));
+            for (int peer : new int[] {1, 3, 2}) {
+                EnginePair connection = pair(client, server, 1000 + peer);
+                connection.client.setEnabledProtocols(new String[] {protocol});
+                connection.handshake();
+                assertEquals(peer == 2 ? 4 : 3, trust.serverChecks.get());
+                connection.close(connection.client);
+            }
+        }
+    }
+
+    @Test
+    public void overlappingResumptionKeepsTheLastCompletedConnection() throws Exception {
+        for (String family : new String[] {"TLS", "DTLS"}) {
+            for (boolean switchVersion : new boolean[] {false, true}) {
+                SSLContext client = TestPki.hitlsContext(family, null, TestPki.trustRoot());
+                SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+                    TestPki.trustRoot());
+                SSLSessionContext cache = client.getClientSessionContext();
+                cache.setSessionCacheSize(switchVersion ? 2 : 1);
+                String version = family + "v1.2";
+                EnginePair first = pair(client, server, 101, version);
+                first.handshake();
+                first.close(first.client);
+
+                EnginePair pending = pair(client, server, 101, version);
+                pending.client.setEnableSessionCreation(false);
+                pending.client.beginHandshake();
+                EnginePair other = switchVersion ? pair(client, server, 101, family + "v1.3")
+                    : pair(client, server, 102, version);
+                other.handshake();
+                other.close(other.client);
+                pending.handshake();
+                pending.close(pending.client);
+                SSLSession last = pending.client.getSession();
+                assertSame(last, cache.getSession(last.getId()));
+                assertFalse(other.client.getSession().isValid());
+                EnginePair next = pair(client, server, 101, version);
+                next.client.setEnableSessionCreation(false);
+                next.handshake();
+                next.close(next.client);
+            }
+        }
+    }
+
+    @Test
+    public void invalidatedOfferIsNotPublishedAfterResumption() throws Exception {
+        checkDiscardedOffer(false);
+        checkDiscardedOffer(true);
+    }
+
+    private static void checkDiscardedOffer(boolean expire) throws Exception {
+        SSLContext client = clientContext();
+        SSLContext server = serverContext();
+        EnginePair first = pair(client, server, 101, "TLSv1.2");
+        first.handshake();
+        SSLSession original = first.client.getSession();
+        first.close(first.client);
+        EnginePair pending = pair(client, server, 101, "TLSv1.2");
+        pending.client.setEnableSessionCreation(false);
+        pending.client.beginHandshake();
+        if (expire) {
+            Thread.sleep(1100);
+            client.getClientSessionContext().setSessionTimeout(1);
+            client.getClientSessionContext().setSessionTimeout(0);
+        } else {
+            original.invalidate();
+        }
+        pending.handshake();
+        pending.close(pending.client);
+        assertFalse(pending.client.getSession().isValid());
+        assertNull(client.getClientSessionContext().getSession(original.getId()));
+    }
+
+    @Test
+    public void serverEvictionAndShrinkAlsoRemoveTheNativeSession() throws Exception {
+        for (String family : new String[] {"TLS", "DTLS"}) {
+            for (int size : new int[] {1, 2}) {
+                TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+                SSLContext client = TestPki.hitlsContext(family, null, trust.asArray());
+                SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+                    TestPki.trustRoot());
+                String version = family + "v1.2";
+                SSLSessionContext cache = server.getServerSessionContext();
+                cache.setSessionCacheSize(size);
+                EnginePair first = pair(client, server, 101, version);
+                first.handshake();
+                first.close(first.client);
+                EnginePair second = pair(client, server, 102, version);
+                second.handshake();
+                second.close(second.client);
+                cache.setSessionCacheSize(1);
+                SSLSession evicted = first.server.getSession();
+                SSLSession kept = second.server.getSession();
+                assertNull(cache.getSession(evicted.getId()));
+                assertSame(kept, cache.getSession(kept.getId()));
+                EnginePair resume = pair(client, server, 102, version);
+                resume.handshake();
+                resume.close(resume.client);
+                assertEquals(2, trust.serverChecks.get());
+                assertFalse(evicted.isValid());
+                EnginePair full = pair(client, server, 101, version);
+                full.handshake();
+                full.close(full.client);
+                assertEquals(3, trust.serverChecks.get());
+                assertFalse(kept.isValid());
+                assertFalse(resume.server.getSession().isValid());
+            }
+        }
+    }
+
+    @Test
+    public void expiredEntryDoesNotDisplaceAFreshSession() throws Exception {
+        SSLContext client = clientContext();
+        SSLContext server = serverContext();
+        SSLSessionContext cache = client.getClientSessionContext();
+        cache.setSessionCacheSize(2);
+        cache.setSessionTimeout(2);
+        EnginePair first = pair(client, server, 101, "TLSv1.2");
+        first.handshake();
+        first.close(first.client);
+        Thread.sleep(1100);
+        EnginePair second = pair(client, server, 102, "TLSv1.2");
+        second.handshake();
+        second.close(second.client);
+        EnginePair resumed = pair(client, server, 101, "TLSv1.2");
+        resumed.client.setEnableSessionCreation(false);
+        resumed.handshake();
+        resumed.close(resumed.client);
+        Thread.sleep(1100);
+        EnginePair last = pair(client, server, 103, "TLSv1.2");
+        last.handshake();
+        last.close(last.client);
+        SSLSession fresh = second.client.getSession();
+        assertSame(fresh, cache.getSession(fresh.getId()));
+        assertTrue(last.client.getSession().isValid());
+        assertFalse(resumed.client.getSession().isValid());
+        EnginePair check = pair(client, server, 102, "TLSv1.2");
+        check.client.setEnableSessionCreation(false);
+        check.handshake();
+        check.close(check.client);
+    }
+
+    @Test
+    public void replacedClientViewIsNoLongerResumable() throws Exception {
+        for (String protocol : TLS_PROTOCOLS) {
+            SSLContext client = clientContext();
+            SSLContext server = serverContext();
+            EnginePair first = pair(client, server, 101, protocol);
+            first.handshake();
+            SSLSession old = first.client.getSession();
+            first.close(first.client);
+            EnginePair second = pair(client, server, 101, protocol);
+            second.client.setEnableSessionCreation(false);
+            second.handshake();
+            SSLSession current = second.client.getSession();
+            second.close(second.client);
+            assertTrue(current.isValid());
+            assertFalse(old.isValid());
+            current.invalidate();
+            assertFalse(old.isValid());
+            assertNull(client.getClientSessionContext().getSession(old.getId()));
+        }
+    }
+
+    @Test
+    public void replacingAClientSessionDropsItsPreviousId() throws Exception {
+        SSLContext client = clientContext();
+        SSLContext server = serverContext();
+        EnginePair first = pair(client, server, 4433);
+        first.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.handshake();
+        SSLSession old = first.client.getSession();
+        first.close(first.client);
+        EnginePair second = pair(client, server, 4433);
+        second.client.setEnabledProtocols(new String[] {"TLSv1.3"});
+        second.handshake();
+        SSLSession current = second.client.getSession();
+        second.close(second.client);
+        SSLSessionContext cache = client.getClientSessionContext();
+        assertNull(cache.getSession(old.getId()));
+        assertFalse(old.isValid());
+        old.invalidate();
+        assertSame(current, cache.getSession(current.getId()));
+    }
+
+    @Test
+    public void shorteningServerTimeoutAppliesBeforeLookup() throws Exception {
+        checkServerTimeoutChange(60, 2, "TLSv1.2", "DTLSv1.2", "TLSv1.3", "DTLSv1.3");
+    }
+
+    @Test
+    public void extendingServerTimeoutKeepsLiveIds() throws Exception {
+        checkServerTimeoutChange(2, 60, "TLSv1.2", "DTLSv1.2");
+    }
+
+    @Test
+    public void shorteningTimeoutPreservesYoungerTickets() throws Exception {
+        SSLContext client = clientContext();
+        SSLContext server = serverContext();
+        SSLSessionContext cache = server.getServerSessionContext();
+        EnginePair old = pair(client, server, 4433, "TLSv1.3");
+        old.handshake();
+        old.close(old.client);
+        Thread.sleep(1200);
+        EnginePair young = pair(client, server, 4434, "TLSv1.3");
+        young.handshake();
+        young.close(young.client);
+        cache.setSessionTimeout(1);
+        assertFalse(old.server.getSession().isValid());
+        assertTrue(young.server.getSession().isValid());
+        EnginePair resumed = pair(client, server, 4434, "TLSv1.3");
+        resumed.client.setEnableSessionCreation(false);
+        resumed.handshake();
+        resumed.close(resumed.client);
+    }
+
+    @Test
+    public void extendingServerTimeoutCannotExtendIssuedTickets() throws Exception {
+        checkServerTimeoutChange(2, 60, "TLSv1.3", "DTLSv1.3");
+    }
+
+    private static void checkServerTimeoutChange(int from, int to, String... protocols) throws Exception {
+        List<EnginePair> retries = new ArrayList<>();
+        List<SSLSession> originals = new ArrayList<>();
+        List<TestPki.CountingTrustManager> checks = new ArrayList<>();
+        for (String protocol : protocols) {
+            String family = protocol.startsWith("DTLS") ? "DTLS" : "TLS";
+            TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+            SSLContext client = TestPki.hitlsContext(family, null, trust.asArray());
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+                TestPki.trustRoot());
+            SSLSessionContext cache = server.getServerSessionContext();
+            cache.setSessionTimeout(from);
+            EnginePair first = pair(client, server, 4433, protocol);
+            first.handshake();
+            first.close(first.client);
+            cache.setSessionTimeout(to);
+            originals.add(first.server.getSession());
+            retries.add(pair(client, server, 4433, protocol));
+            checks.add(trust);
+        }
+        Thread.sleep(2200);
+        for (int i = 0; i < protocols.length; i++) {
+            EnginePair next = retries.get(i);
+            next.handshake();
+            boolean expired = to < from || protocols[i].endsWith("1.3");
+            assertEquals(protocols[i], expired ? 2 : 1, checks.get(i).serverChecks.get());
+            assertEquals(protocols[i], !expired, originals.get(i).isValid());
+            assertTrue(protocols[i], next.server.getSession().isValid());
+            next.close(next.client);
+        }
+    }
+
+    @Test
+    public void resumedServerReportsTheOriginalCertificate() throws Exception {
+        TestPki.Identity ec = TestPki.issue(TestPki.intermediate("EC"), "EC-local", "EC",
+            new String[] {"localhost"}, null, true);
+        for (String protocol : new String[] {"TLSv1.2", "DTLSv1.2", "TLSv1.3", "DTLSv1.3"}) {
+            String family = protocol.startsWith("DTLS") ? "DTLS" : "TLS";
+            SSLContext client = TestPki.hitlsContext(family, null, TestPki.trustRoot());
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(ec, TestPki.server(TestPki.RSA)),
+                TestPki.trustRoot());
+            for (int i = 0; i < 3; i++) {
+                EnginePair current = pair(client, server, 4433, protocol);
+                if (protocol.endsWith("1.2")) {
+                    current.client.setEnabledCipherSuites(new String[] {"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"});
+                }
+                current.client.setEnableSessionCreation(i == 0);
+                current.handshake();
+                SSLSession local = current.server.getSession();
+                SSLSession remote = current.client.getSession();
+                assertEquals(protocol, remote.getPeerCertificates()[0], local.getLocalCertificates()[0]);
+                assertEquals(protocol, remote.getPeerPrincipal(), local.getLocalPrincipal());
+                current.close(current.client);
+            }
+        }
+    }
+
+    @Test
     public void expiredSessionsAreNotResumed() throws Exception {
         // One pair where the client's context lets the session expire, one where the server's does.
         TestPki.CountingTrustManager[] trust = {
@@ -565,6 +874,46 @@ public class HiTlsContextTest extends BaseTest {
             assertEquals("pair " + i + ": full handshake after the timeout", 2, trust[i].serverChecks.get());
             assertArrayEquals(new byte[] {1}, late.transfer(late.client, new byte[] {1}));
         }
+    }
+
+    @Test
+    public void extendingTimeoutCannotReviveExpiredSessions() throws Exception {
+        SSLContext client = clientContext();
+        SSLContext server = serverContext();
+        EnginePair first = pair(client, server, 4433);
+        first.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        first.handshake();
+        SSLSession original = first.client.getSession();
+        SSLSession remote = first.server.getSession();
+        first.close(first.client);
+        Thread.sleep(1100);
+        for (SSLSession session : new SSLSession[] {original, remote}) {
+            SSLSessionContext cache = session.getSessionContext();
+            assertSame(session, cache.getSession(session.getId()));
+            cache.setSessionTimeout(1);
+            assertNull(cache.getSession(session.getId()));
+            cache.setSessionTimeout(0);
+            assertFalse(session.isValid());
+        }
+    }
+
+    @Test
+    public void timeoutChangeScansPastAFreshEntry() throws Exception {
+        HiTlsSessionContext cache = new HiTlsSessionContext(false, false);
+        HiTlsSession old = new HiTlsSession(cache, "localhost", 443, false);
+        Thread.sleep(1100);
+        HiTlsSession fresh = new HiTlsSession(cache, "localhost", 444, false);
+        fresh.setId(new byte[] {1});
+        cache.register(fresh, false);
+        HiTlsSession resumed = new HiTlsSession(cache, "localhost", 443, false);
+        resumed.inheritFrom(old);
+        resumed.setId(new byte[] {2});
+        cache.register(resumed, false);
+        cache.setSessionTimeout(1);
+        cache.setSessionTimeout(0);
+        assertSame(fresh, cache.getSession(fresh.getId()));
+        assertFalse(resumed.isValid());
+        assertNull(cache.getSession(resumed.getId()));
     }
 
     @Test
@@ -626,15 +975,72 @@ public class HiTlsContextTest extends BaseTest {
 
         firstSession.invalidate();
         SSLSessionContext sessions = clientContext.getClientSessionContext();
-        assertSame("the resumed session is still registed under the shared id", secondSession,
+        assertSame("the resumed session is still registered under the shared id", secondSession,
             sessions.getSession(secondSession.getId()));
+        second.close(second.client);
+        EnginePair third = pair(clientContext, serverContext, 4433);
+        third.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        third.client.setEnableSessionCreation(false);
+        third.handshake();
+        third.close(third.client);
+    }
+
+    @Test
+    public void invalidatingTheResumedClientSessionDropsItsHandle() throws Exception {
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext client = TestPki.hitlsContext("TLS", null, trust.asArray());
+        SSLContext server = serverContext();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            EnginePair connection = pair(client, server, 4433);
+            connection.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+            connection.handshake();
+            connection.close(connection.client);
+            if (attempt == 1) {
+                assertEquals(1, trust.serverChecks.get());
+                connection.client.getSession().invalidate();
+            }
+        }
+        assertEquals(2, trust.serverChecks.get());
+    }
+
+    @Test
+    public void serverInvalidationCoversAllViewsOfTheSameSessionId() throws Exception {
+        for (boolean dtls : new boolean[] {false, true}) {
+            String family = dtls ? "DTLS" : "TLS";
+            String[] protocols = {family + "v1.2"};
+            TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+            SSLContext client = TestPki.hitlsContext(family, null, trust.asArray());
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+                TestPki.trustRoot());
+            SSLSessionContext cache = server.getServerSessionContext();
+            cache.setSessionCacheSize(0);
+            SSLSession[] sessions = new SSLSession[3];
+            for (int i = 0; i < sessions.length; i++) {
+                EnginePair connection = dtls ? EnginePair.dtls(client, server) : EnginePair.tls(client, server);
+                connection.client.setEnabledProtocols(protocols);
+                connection.server.setEnabledProtocols(protocols);
+                connection.handshake();
+                sessions[i] = connection.server.getSession();
+                connection.close(connection.client);
+            }
+            assertEquals(1, trust.serverChecks.get());
+            assertArrayEquals(sessions[0].getId(), sessions[2].getId());
+            assertSame(sessions[2], cache.getSession(sessions[0].getId()));
+            sessions[0].invalidate();
+            assertFalse(sessions[1].isValid());
+            assertFalse(sessions[2].isValid());
+            assertNull(cache.getSession(sessions[0].getId()));
+            EnginePair next = dtls ? EnginePair.dtls(client, server) : EnginePair.tls(client, server);
+            next.client.setEnabledProtocols(protocols);
+            next.server.setEnabledProtocols(protocols);
+            next.handshake();
+            assertEquals(2, trust.serverChecks.get());
+            next.close(next.client);
+        }
     }
 
     @Test
     public void invalidatingAServerSessionPreventsResumption() throws Exception {
-        // A server session also lives in the cache inside openHiTLS. invalidate() must drop it
-        // there too, otherwise the peer can resume it and skip the trust manager. TLS 1.2 resumes
-        // by session id, which is exactly the id the native cache is keyed by.
         TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
         SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
         SSLContext serverContext = serverContext();
@@ -656,6 +1062,61 @@ public class HiTlsContextTest extends BaseTest {
         second.handshake();
         second.close(second.client);
         assertEquals("the invalidated server session must not resume", 2, trust.serverChecks.get());
+    }
+
+    @Test
+    public void invalidatingADtls12ServerSessionPreventsResumption() throws Exception {
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("DTLS", null, trust.asArray());
+        SSLContext serverContext =
+            TestPki.hitlsContext("DTLS", TestPki.keyManagers(TestPki.server(TestPki.EC)), TestPki.trustRoot());
+
+        EnginePair first = EnginePair.dtls(clientContext, serverContext);
+        first.client.setEnabledProtocols(new String[] {"DTLSv1.2"});
+        first.server.setEnabledProtocols(new String[] {"DTLSv1.2"});
+        first.handshake();
+        assertEquals(1, trust.serverChecks.get());
+        SSLSession serverSession = first.server.getSession();
+        assertTrue(serverSession.getId().length > 0);
+        first.close(first.client);
+
+        serverSession.invalidate();
+
+        EnginePair second = EnginePair.dtls(clientContext, serverContext);
+        second.client.setEnabledProtocols(new String[] {"DTLSv1.2"});
+        second.server.setEnabledProtocols(new String[] {"DTLSv1.2"});
+        second.handshake();
+        second.close(second.client);
+        assertEquals("the invalidated server session must not resume", 2, trust.serverChecks.get());
+    }
+
+    @Test
+    public void ticketResumptionRequiresTheIssuingServerSession() throws Exception {
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
+        SSLContext serverContext = serverContext();
+
+        EnginePair first = pair(clientContext, serverContext, 4433);
+        first.client.setEnabledProtocols(new String[] {"TLSv1.3"});
+        first.server.setEnabledProtocols(new String[] {"TLSv1.3"});
+        first.handshake();
+        assertEquals(1, trust.serverChecks.get());
+        SSLSession serverSession = first.server.getSession();
+        first.close(first.client);
+
+        serverSession.invalidate();
+
+        EnginePair second = pair(clientContext, serverContext, 4433);
+        second.client.setEnabledProtocols(new String[] {"TLSv1.3"});
+        second.server.setEnabledProtocols(new String[] {"TLSv1.3"});
+        second.handshake();
+        second.close(second.client);
+        assertEquals(2, trust.serverChecks.get());
+        EnginePair third = pair(clientContext, serverContext, 4433, "TLSv1.3");
+        third.client.setEnableSessionCreation(false);
+        third.handshake();
+        third.close(third.client);
+        assertEquals(2, trust.serverChecks.get());
     }
 
     // ---- the "Default" context ---------------------------------------------------------------

@@ -88,6 +88,11 @@ final class HostnameChecker {
         String address = literal;
         int zone = address.indexOf('%');
         if (zone >= 0) {
+            // A zone id (RFC 6874) belongs to an IPv6 address, and it is not optional: a zone
+            // on anything else, or an empty one, is not an address literal.
+            if (zone == 0 || zone == address.length() - 1 || address.indexOf(':') < 0) {
+                return null;
+            }
             address = address.substring(0, zone);
         }
         return address.indexOf(':') >= 0 ? parseIpv6(address) : parseIpv4(address);
@@ -128,7 +133,7 @@ final class HostnameChecker {
             return null; // the address may be compressed in one place only
         }
         if (compression < 0) {
-            int[] groups = parseIpv6Groups(literal, 0, literal.length());
+            int[] groups = parseIpv6Groups(literal, 0, literal.length(), true);
             if (groups == null || groups.length != 8) {
                 return null;
             }
@@ -136,8 +141,10 @@ final class HostnameChecker {
             fillIpv6Groups(address, 0, groups);
             return ipv4OrMapped(address);
         }
-        int[] head = parseIpv6Groups(literal, 0, compression);
-        int[] tail = parseIpv6Groups(literal, compression + 2, literal.length());
+        // An IPv4 tail stands for the last two groups and only at the very end of the
+        // address (RFC 4291): what comes before a "::" is all IPv6 groups.
+        int[] head = parseIpv6Groups(literal, 0, compression, false);
+        int[] tail = parseIpv6Groups(literal, compression + 2, literal.length(), true);
         if (head == null || tail == null || head.length + tail.length > 7) {
             // The compression stands for at least one zero group.
             return null;
@@ -165,8 +172,12 @@ final class HostnameChecker {
         return address;
     }
 
-    /** Parses the groups between the bounds of the literal; null if they are not well formed. */
-    private static int[] parseIpv6Groups(String literal, int from, int to) {
+    /**
+     * Parses the groups between the bounds of the literal; null if they are not well formed.
+     * An IPv4 tail is accepted only when {@code ipv4Tail} allows it, which is the case when
+     * the bounds reach the end of the whole address.
+     */
+    private static int[] parseIpv6Groups(String literal, int from, int to, boolean ipv4Tail) {
         if (from == to) {
             return new int[0];
         }
@@ -185,7 +196,7 @@ final class HostnameChecker {
             }
             if (group.indexOf('.') >= 0) {
                 // An IPv4 tail stands in for the last two groups, and it must be the last one.
-                if (i != count - 1) {
+                if (i != count - 1 || !ipv4Tail) {
                     return null;
                 }
                 byte[] v4 = parseIpv4(group);
@@ -202,7 +213,9 @@ final class HostnameChecker {
                 return null;
             }
             for (int j = 0; j < group.length(); j++) {
-                if (Character.digit(group.charAt(j), 16) < 0) {
+                char c = group.charAt(j);
+                if ((c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
+                    // Hex digits are ASCII: full-width digits are not hex here.
                     return null;
                 }
             }

@@ -557,9 +557,11 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
 ```
 
 - 每次 `wrap` 调用最多生成一个数据报，每次 `unwrap` 调用接收一个数据报。
-- 最大数据报为 1472 字节，除非 `SSLParameters.setMaximumPacketSize` 设置了另一限制（至少 208 字节）。该 setter 随 Java 9 引入；在 Java 8 上无法更改限制。
-- 重传由 openHiTLS 的定时器驱动。如果在握手状态为 `NEED_UNWRAP` 时没有数据报到达，请调用 `wrap`：一旦定时器到期，它会再次生成最后一个 flight。
-- DTLS 1.2 握手的最后一个 flight 没有任何确认。未收到它的对端会再次发送其 Finished，此时 `unwrap` 会报告 `NEED_WRAP`，尽管本端握手已经结束：像处理任何其他握手状态一样调用 `wrap`，并发送其产生的数据报。
+- Java 9 及以上版本可用 `SSLParameters.setMaximumPacketSize` 设置发出的 TLS 记录或 DTLS 数据报的目标大小，设为 0 恢复默认值。
+  DTLS 默认 1472 字节，最小 208 字节。TLS 握手分片的明文上限最低可设为 512 字节。一次 TLS `wrap` 可输出多条记录。
+- DTLS 握手默认启用重传。在 `NEED_UNWRAP` 状态下没有收到数据报时，调用 `wrap` 可在定时器到期后重发上一组握手消息。
+  Java 9 及以上版本可在握手前通过 `SSLParameters.setEnableRetransmissions(false)` 关闭重传。
+- 启用重传时，如果对端再次发送 Finished 请求重发 DTLS 1.2 握手的最后一组消息，即使本端握手已结束，`unwrap` 也会报告 `NEED_WRAP`。此时调用 `wrap` 并发送其产生的数据报。
 - DTLS 服务器会将其 HelloVerifyRequest cookie 绑定到提供给它的对端地址。请使用 `createSSLEngine(peerHost, peerPort)` 创建服务器引擎，以便 cookie 携带该地址；未提供对端地址创建的引擎会产生不含地址信息的 cookie。
 
 ### 密钥交换组（JSSE）
@@ -585,8 +587,9 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 | `SecP256r1MLKEM768`、`SecP384r1MLKEM1024` | TLS 1.3、DTLS 1.3 | 否 |
 | `brainpoolP256r1`、`brainpoolP384r1`、`brainpoolP512r1` | TLS 1.2、DTLS 1.2 | 否 |
 
-- 如果 openHiTLS 构建包含某个组，则该组可用。`getSupportedSSLParameters().getNamedGroups()`
-  列出可启用的组，`getSSLParameters().getNamedGroups()` 列出已启用的组。
+- 在 Java 20 及以上版本，`getSupportedSSLParameters().getNamedGroups()` 列出当前构建对该协议族支持的组。
+  `jdk.tls.disabledAlgorithms` 禁用的组仍保留在支持列表中，但会从
+  `getSSLParameters().getNamedGroups()` 返回的启用列表中移除。
 - 名称匹配不区分大小写。未知名称、另一协议族的名称以及重复项会被忽略。若列表最终不包含任何组，握手会在开始前失败。
 - 系统属性在创建引擎、套接字或服务器套接字时读取，因此可在运行时更改。空值表示使用默认值。
 - 客户端为其第一个组发送密钥共享。如果该组是混合组，它还会为其第一条椭圆曲线添加一个密钥共享，从而在与缺少混合组的服务器通信时节省一次往返。
@@ -604,25 +607,38 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - 传递给 `SSLContext.init` 的 `SecureRandom` 会被忽略；openHiTLS 使用自己的 DRBG。
 - 不暴露 TLCP、PSK 和 CCM_8 密码套件。
 - 不支持重协商。
-- 对端的 close_notify 会立即得到应答，因此连接无法半关闭。
-- 没有对端 close_notify 的流结束默认按正常结束上报。设置系统属性
-  `com.sun.net.ssl.requireCloseNotify` 后，改为抛出 `SSLProtocolException`。该属性在类加载时
+- 收到对端的 `close_notify` 后会自动应答。本地调用 `SSLSocket.shutdownOutput()` 后仍可接收对端数据。
+- 没有对端 close_notify 的流结束默认按正常结束上报。将系统属性
+  `com.sun.net.ssl.requireCloseNotify` 设为 `true` 后，改为抛出 `SSLProtocolException`。该属性在类加载时
   读取一次，仅对 `SSLSocket` 生效；`SSLEngine` 使用者通过 `closeInbound()` 自行判断。
-- `jdk.tls.disabledAlgorithms` 中的名字（精确名和 `*` 通配，`include` 项会被解析）会过滤连接
-  可启用的协议版本、密码套件和密钥交换组，被禁用的名字不会被协商；被禁用的密码套件也会从支持
-  列表中移除，被禁用的协议或命名组则保留在支持列表中，与 SunJSSE 一致。当信任管理器是收不到
-  握手上下文的普通 `X509TrustManager` 时，该
-  属性还会像 SunJSSE 包装这类管理器时那样应用到证书链：签名算法会按其全名、哈希名或密钥算法
-  名被禁用（例如 `MD5` 会命中 `MD5withRSA`），`keySize < N` 条目会禁用低于该长度的证书密钥。
-  通过 `SSLParameters` 设置的 `AlgorithmConstraints` 会应用到同一条链。二者在选择协议、密码
-  套件和组时都不会被参考；`jdk.certpath.disabledAlgorithms` 属于证书路径验证器的职责，本提供
-  者不读取。会话报告的签名算法列表仍是静态的。
+- 安全属性 `jdk.tls.disabledAlgorithms` 过滤可启用的协议、命名组和密码套件。只有禁用的套件也会移出支持列表。
+  同名的 `-D` 系统属性无效。规则可指定套件组成部分，如 `DHE`、`AES_128_CBC`、`SHA1`，
+  也可用 `TLS_RSA_*`、`TLS_*_CBC_*` 等模式匹配套件。带通配符的模式必须以 `TLS_` 开头，否则首次使用时
+  会抛出 `ExceptionInInitializerError`。TLS 1.2 的 `CBC_SHA` 套件同时检查记录 MAC 使用的 SHA-1
+  和 PRF 使用的 SHA-256。
+- 普通 `X509TrustManager` 接受证书链后，提供者再按该属性检查证书签名、公钥、命名曲线和密钥长度。
+  若链尾证书是信任管理器列出的信任锚，则跳过该证书。禁用曲线时应单独列出曲线名，例如 `secp256r1`。
+  `keySize` 支持 `<`、`<=`、`>`、`>=`、`==` 和 `!=`。
+  `denyAfter YYYY-MM-DD` 从指定日期的 UTC 零时起生效。以 `&` 连接的密钥长度和日期条件必须全部满足，逗号分隔的规则独立生效。
+  `include jdk.disabled.namedCurves` 只展开一层。未知条件关键字会导致首次初始化失败。
+  `jdkCA`、`usage TLSServer` 和 `usage TLSClient` 属于证书路径约束，在此属性中不限制证书密钥。
+  如需按客户端或服务端限制证书，请在 `jdk.certpath.disabledAlgorithms` 中配置。
+- 该属性也按签名方案名、密钥算法、JCA 签名算法和关联曲线过滤签名方案。单独列出的名称同时限制握手签名和证书签名。
+  可用 `usage HandshakeSignature` 或 `usage CertificateSignature` 限定签名用途。例如，
+  `rsa_pkcs1_sha1 usage HandshakeSignature` 只限制握手签名。只有首个条件能指定签名用途，
+  同一个 `usage` 不能混用签名用途和证书路径用途。
+- 握手时，`SSLParameters.setAlgorithmConstraints` 会进一步限制当前连接的协议、套件、命名组和签名方案，
+  保留原有配置列表。套件回调接收完整套件名。若要按 `AES` 等分量禁用套件，请使用 `jdk.tls.disabledAlgorithms`。
+  提供者检查本地和对端证书，包括会话恢复时可取得的证书。证书公钥按密钥用途扩展检查，
+  能取得签发者公钥时还会结合该公钥检查签名。临时 Diffie-Hellman 参数由原生协议栈控制。
+  会话报告本地允许的证书签名算法。对端列表取自 ClientHello 或 CertificateRequest，对端未发送时返回空数组。
 - 主机名校验把地址当作字面字节序列解析，不做任何名字解析：字符串形式不是字面量的 iPAddress 条目
   （例如恶意证书可能携带的名字约束 `a.b.c.d/m` 子网形式）会被拒绝，而不是交给解析器。IPv4 映射
   的 IPv6 字面量与证书中的 IPv4 条目相互匹配；通配符只覆盖最左侧的整个 label，且不覆盖 `co.uk`
   一类的多级公共后缀。后缀列表是 Public Suffix List 的尽力而为子集，且该限制施加于每一张证书，
   而非像 SunJSSE 那样只施加于链到公共 CA 的证书。
-- 签名方案是 openHiTLS 的默认值。`SSLParameters.setSignatureSchemes` 以及
+- 签名方案默认采用 openHiTLS 的列表。升级 openHiTLS 时，需核对 `HiTlsSignatureScheme` 中的名称、
+  顺序和 JCA 签名算法映射。证书链检查会拒绝未匹配到允许算法的签名。`SSLParameters.setSignatureSchemes` 以及
   `jdk.tls.client.SignatureSchemes` 和 `jdk.tls.server.SignatureSchemes` 系统属性不会被评估。
 - 不支持 `SSLSession.getPeerCertificateChain()`（已弃用的 `javax.security.cert` API）。
 - 如果在 `init` 之前使用 `SSLContext`，会抛出 `IllegalStateException`。
@@ -641,7 +657,10 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - 服务器会将要求客户端认证和不要求客户端认证时建立的会话分开保存。在另一设置下提供的会话不会被恢复：TLS 1.2 回退到完整握手，TLS 1.3 握手失败，客户端丢弃该会话。
 - 通过票据恢复后，服务器会话仅包含客户端的叶子证书。
 - 由票据承载的会话在线上没有标识符；此时 `SSLSession.getId()` 返回本地生成的标识符。
-- 服务器不签发 (D)TLS 1.2 会话票据，因此其会话以 session-id 为键；服务器端的 `SSLSession.invalidate()` 会从 openHiTLS 内部的缓存中移除该会话，对端便无法再恢复它。TLS 1.3 恢复使用票据，无法按 id 撤销：已签发的票据是加密的，由 openHiTLS 自行解析。
+- 客户端和服务端先清除过期会话，容量不足时按握手完成顺序淘汰最早的一项。
+  客户端同步更新会话 ID 和对端索引。服务端每次恢复前按当前超时检查会话。应用数据收发不改变 `SSLSession.getLastAccessedTime()`。
+- (D)TLS 1.2 按会话 ID 恢复。(D)TLS 1.3 服务端按票据的 SHA-256 摘要查找原会话的本地证书链，由原生层验证票据。
+  延长超时不会改变已签发票据的有效期。原会话过期、被淘汰或调用 `SSLSession.invalidate()` 后，对应票据无法再用于恢复。
 
 服务器端：
 
@@ -765,6 +784,10 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`、`TLS_DHE_RSA_WITH_AES_256_CBC_SHA256`、`TLS_DHE_RSA_WITH_AES_128_CBC_SHA256`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`、`TLS_DHE_RSA_WITH_AES_256_CBC_SHA`、`TLS_DHE_RSA_WITH_AES_128_CBC_SHA`
 - `TLS_RSA_WITH_AES_256_GCM_SHA384`、`TLS_RSA_WITH_AES_128_GCM_SHA256`、`TLS_RSA_WITH_AES_256_CCM`、`TLS_RSA_WITH_AES_128_CCM`、`TLS_RSA_WITH_AES_256_CBC_SHA256`、`TLS_RSA_WITH_AES_128_CBC_SHA256`、`TLS_RSA_WITH_AES_256_CBC_SHA`、`TLS_RSA_WITH_AES_128_CBC_SHA`
+
+运行中 JDK 的 `jdk.tls.disabledAlgorithms` 会从上表移除禁用的套件。JDK 11、17、21 的近期更新（11.0.33、17.0.21、
+21.0.13 及之后）在该属性中带有 `TLS_RSA_*`，因此上面的 `TLS_RSA_WITH_*` 套件在这些 JDK 上
+不可用。显式设置支持列表之外的任一套件会抛出 `IllegalArgumentException`，原启用列表保持不变。
 
 ## 许可证
 

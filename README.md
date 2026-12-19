@@ -15,7 +15,7 @@ HiTLS4J integrates the openHiTLS cryptographic library with Java applications th
 HiTLS4J provides the following cryptographic functionalities:
 
 ### Symmetric Ciphers
-- **AES**: Supports ECB, CBC, CTR, CFB, OFB, GCM, and XTS modes with various padding options
+- **AES**: Supports ECB, CBC, CTR, and GCM modes with various padding options
 - **SM4**: Supports ECB, CBC, CTR, GCM, CFB, OFB, and XTS modes with various padding options
 
 ### Asymmetric Ciphers
@@ -604,13 +604,15 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
 ```
 
 - Every `wrap` call produces at most one datagram, and every `unwrap` call takes one datagram.
-- The largest datagram is 1472 bytes unless `SSLParameters.setMaximumPacketSize` sets another
-  limit (at least 208 bytes). The setter came with Java 9; on Java 8 the limit cannot be changed.
-- Retransmission is driven by the timer of openHiTLS. If no datagram arrives while the handshake
-  status is `NEED_UNWRAP`, call `wrap`: once the timer has expired it produces the last flight again.
-- Nothing acknowledges the last flight of a DTLS 1.2 handshake. A peer that did not get it sends
-  its Finished again, and `unwrap` then reports `NEED_WRAP` although the handshake of this side is
-  over: call `wrap`, as for any other handshake status, and send the datagrams it produces.
+- On Java 9 and later, `SSLParameters.setMaximumPacketSize` sets the target size of outgoing
+  TLS records or DTLS datagrams. Zero restores the default. DTLS defaults to 1472 bytes and
+  requires at least 208 bytes. TLS handshake fragments have a minimum configurable limit of
+  512 plaintext bytes. A TLS `wrap` call may return several records.
+- DTLS handshake retransmissions are enabled by default. If no datagram arrives during
+  `NEED_UNWRAP`, call `wrap` to resend the last flight once the timer expires. On Java 9
+  and later, set `SSLParameters.setEnableRetransmissions(false)` before the handshake to disable retries.
+- With retransmissions enabled, a repeated Finished can trigger a retry of the last DTLS 1.2
+  flight. If `unwrap` reports `NEED_WRAP` after the handshake, call `wrap` and send its datagrams.
 - A DTLS server binds its HelloVerifyRequest cookie to the peer address it was given. Create the
   server engine with `createSSLEngine(peerHost, peerPort)` so the cookie carries that address; an
   engine created without a peer address produces a cookie without address information.
@@ -639,8 +641,10 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 | `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` | TLS 1.3, DTLS 1.3 | no |
 | `brainpoolP256r1`, `brainpoolP384r1`, `brainpoolP512r1` | TLS 1.2, DTLS 1.2 | no |
 
-- A group is available if the openHiTLS build has it. `getSupportedSSLParameters().getNamedGroups()`
-  lists what can be enabled, and `getSSLParameters().getNamedGroups()` what is enabled.
+- On Java 20 and later, `getSupportedSSLParameters().getNamedGroups()` lists the groups the
+  build supports for this protocol family. Groups disabled by `jdk.tls.disabledAlgorithms`
+  stay on that list and are removed from the enabled list returned by
+  `getSSLParameters().getNamedGroups()`.
 - Names are matched without regard to case. Unknown names, names of the other protocol family and
   repetitions are ignored. A list that leaves no group makes the handshake fail before it starts.
 - The system property is read when an engine, socket or server socket is created, so it can be
@@ -671,23 +675,44 @@ General:
 - The `SecureRandom` passed to `SSLContext.init` is ignored; openHiTLS uses its own DRBG.
 - TLCP, PSK and CCM_8 cipher suites are not exposed.
 - Renegotiation is not supported.
-- A close_notify from the peer is answered immediately, so a connection cannot be half-closed.
+- The provider replies to the peer's `close_notify` automatically. After a local
+  `SSLSocket.shutdownOutput()`, the application can still read from the peer.
 - An end of stream without the peer's close_notify is a plain end of stream by default. With the
-  system property `com.sun.net.ssl.requireCloseNotify` it is reported as an `SSLProtocolException`
-  instead. The property is read once, when the class is loaded, and affects only `SSLSocket`;
-  an `SSLEngine` user decides for itself through `closeInbound()`.
-- The names of `jdk.tls.disabledAlgorithms` filter the protocols, cipher suites and key exchange
-  groups a connection can enable, exact names and `*` patterns alike, so a disabled name cannot be
-  negotiated; a disabled cipher suite also leaves the supported list, while a disabled protocol or
-  named group stays listed there, as in SunJSSE. For a plain
-  `X509TrustManager`, which receives no handshake context, the property is also applied to the
-  certificate chain, as SunJSSE does when it wraps such a manager: a signature algorithm is ruled
-  out by its whole name or its hash or key pieces (so `MD5` hits `MD5withRSA`), and a `keySize < N`
-  entry rules out a certificate key below that size. An `AlgorithmConstraints` set through
-  `SSLParameters` is applied to the same chain. Neither is consulted when the protocols, cipher
-  suites or groups are chosen, and `jdk.certpath.disabledAlgorithms` is the certificate path
-  validator's domain and is not read. The signature algorithm lists reported by a session remain
-  static.
+  system property `com.sun.net.ssl.requireCloseNotify` set to `true` it is reported as an
+  `SSLProtocolException` instead. The property is read once, when the class is loaded, and
+  affects only `SSLSocket`; an `SSLEngine` user decides for itself through `closeInbound()`.
+- The security property `jdk.tls.disabledAlgorithms` filters enabled protocols, named groups and
+  cipher suites. Only disabled suites also leave the supported list. Use a security property,
+  since a `-D` system property of the same name has no effect.
+  Rules can name a suite component such as `DHE`, `AES_128_CBC` or `SHA1`, or match a suite
+  with a pattern such as `TLS_RSA_*` or `TLS_*_CBC_*`. A wildcard outside a pattern starting
+  with `TLS_` causes an `ExceptionInInitializerError` on first use. For TLS 1.2 `CBC_SHA`
+  suites, both the SHA-1 record MAC and the SHA-256 PRF count.
+- After a plain `X509TrustManager` accepts a chain, the provider checks certificate signatures,
+  public keys, named curves and key sizes against that property. It skips a final certificate listed
+  as a trust anchor. To disable a curve, list its name alone, for example `secp256r1`.
+  `keySize` supports `<`, `<=`, `>`, `>=`, `==` and `!=`. `denyAfter YYYY-MM-DD`
+  takes effect at midnight UTC on that date. Key size and date conditions joined by `&` must
+  all hold. Comma-separated rules apply independently. The provider expands
+  `include jdk.disabled.namedCurves` once. Unknown condition keywords fail initialization.
+  Certificate path conditions such as `jdkCA`, `usage TLSServer` and `usage TLSClient` do not
+  restrict certificate keys in this property. Use `jdk.certpath.disabledAlgorithms` for
+  certificate restrictions specific to clients or servers.
+- The property also filters signature schemes by name, key algorithm, JCA signature algorithm
+  and associated curve. Plain names apply to handshake and certificate signatures. Use
+  `usage HandshakeSignature` or `usage CertificateSignature` to restrict the scope. For example,
+  `rsa_pkcs1_sha1 usage HandshakeSignature` applies only to handshake signatures. Only the first
+  condition can set a signature scope. A single `usage` cannot mix signature and certificate path usages.
+- At handshake time, `SSLParameters.setAlgorithmConstraints` further limits protocols, cipher
+  suites, named groups and signature schemes for that connection. The configured lists stay
+  unchanged. The cipher suite callback receives the full suite name. To disable suites by
+  component such as `AES`, use `jdk.tls.disabledAlgorithms`.
+  The provider checks local and peer certificates, including those available on
+  resumption. It uses the key usage extension for certificate keys and checks the signature
+  with the issuer key when available. The native stack controls ephemeral Diffie-Hellman
+  parameters. Sessions report the locally permitted certificate signature algorithms.
+  The peer list follows the signature schemes in ClientHello or CertificateRequest.
+  It is empty if the peer sent no list.
 - Host name verification parses addresses as literal byte sequences, with no name lookup: an
   iPAddress entry whose string form is not a literal — the name-constraints subnet form
   `a.b.c.d/m`, which a hostile certificate may carry — is rejected rather than resolved. An
@@ -695,7 +720,9 @@ General:
   whole left-most label and never a multi-label public suffix such as `co.uk`. The suffixes are a
   best-effort subset of the Public Suffix List, and the restriction is applied to every
   certificate rather than only to those that chain to a public CA, as SunJSSE does.
-- The signature schemes are the defaults of openHiTLS. `SSLParameters.setSignatureSchemes` and
+- Signature schemes default to the openHiTLS list. When upgrading openHiTLS, check the names,
+  order and JCA mappings in `HiTlsSignatureScheme`. The provider's chain check rejects signatures
+  that match no permitted algorithm. `SSLParameters.setSignatureSchemes` and
   the `jdk.tls.client.SignatureSchemes` and `jdk.tls.server.SignatureSchemes` system properties
   are not evaluated.
 - `SSLSession.getPeerCertificateChain()` (the deprecated `javax.security.cert` API) is not supported.
@@ -735,10 +762,13 @@ Session resumption:
 - After a resumption by ticket a server session contains only the leaf certificate of the client.
 - A session carried by a ticket has no identifier on the wire; `SSLSession.getId()` then returns
   an identifier generated locally.
-- The server does not issue (D)TLS 1.2 session tickets, so its sessions are keyed by their id and
-  `SSLSession.invalidate()` on the server side removes that session from the cache inside openHiTLS;
-  a peer can no longer resume it. TLS 1.3 resumption uses tickets instead, which cannot be revoked
-  by id: an issued ticket is encrypted and resolved by openHiTLS on its own.
+- Both sides remove expired sessions before evicting the earliest completed handshake at capacity.
+  The client updates its ID and peer indexes together. The server checks the current timeout
+  before each lookup. Application data does not change `SSLSession.getLastAccessedTime()`.
+- (D)TLS 1.2 resumes by session ID. For (D)TLS 1.3, the server indexes each ticket by its SHA-256
+  digest to recover the original local certificate chain. The native stack verifies the ticket.
+  Extending the timeout cannot extend an issued ticket's lifetime. Expiration, eviction or
+  `SSLSession.invalidate()` removes the issuing session and prevents its tickets from resuming.
 
 Server side:
 
@@ -798,7 +828,7 @@ Interoperability:
 ## Supported Algorithms
 
 ### Cipher Algorithms
-- `AES` (with modes: ECB, CBC, CTR, CFB, OFB, GCM, XTS)
+- `AES` (with modes: ECB, CBC, CTR, GCM)
 - `SM4` (with modes: ECB, CBC, CTR, GCM, CFB, OFB, XTS)
 - `RSA`
 - `SM2`
@@ -874,6 +904,11 @@ Supported, to be enabled with `setEnabledCipherSuites`:
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`, `TLS_DHE_RSA_WITH_AES_256_CBC_SHA256`, `TLS_DHE_RSA_WITH_AES_128_CBC_SHA256`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`, `TLS_DHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_DHE_RSA_WITH_AES_128_CBC_SHA`
 - `TLS_RSA_WITH_AES_256_GCM_SHA384`, `TLS_RSA_WITH_AES_128_GCM_SHA256`, `TLS_RSA_WITH_AES_256_CCM`, `TLS_RSA_WITH_AES_128_CCM`, `TLS_RSA_WITH_AES_256_CBC_SHA256`, `TLS_RSA_WITH_AES_128_CBC_SHA256`, `TLS_RSA_WITH_AES_256_CBC_SHA`, `TLS_RSA_WITH_AES_128_CBC_SHA`
+
+The running JDK's `jdk.tls.disabledAlgorithms` can remove suites from these lists. Recent updates of JDK 11,
+17 and 21 (11.0.33, 17.0.21, 21.0.13 and later) carry `TLS_RSA_*` in that property, so the
+`TLS_RSA_WITH_*` suites above are unavailable. Explicitly setting any suite outside the supported
+list throws `IllegalArgumentException` and leaves the enabled suites unchanged.
 
 ## License
 

@@ -49,7 +49,7 @@ final class HiTlsContextData {
         // getSupportedSSLParameters reports what the provider can do: a disabled protocol or
         // named group stays listed, but a disabled cipher suite does not, as in SunJSSE.
         params.enabledProtocols = HiTlsProtocol.supported(dtls);
-        params.enabledCipherSuites = DisabledAlgorithms.withoutDisabled(HiTlsCipherSuite.supportedNames());
+        params.enabledCipherSuites = DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames());
         params.namedGroups = HiTlsNamedGroup.supportedNames(dtls);
         return params;
     }

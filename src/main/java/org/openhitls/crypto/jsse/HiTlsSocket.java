@@ -18,15 +18,19 @@ package org.openhitls.crypto.jsse;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketException;
+import java.net.SocketOption;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -69,8 +73,9 @@ final class HiTlsSocket extends SSLSocket {
 
     private final ReentrantLock handshakeLock = new ReentrantLock();
     private final ReentrantLock readLock = new ReentrantLock();
+    private final Object inputShutdownLock = new Object();
     private final ReentrantLock writeLock = new ReentrantLock();
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean closeStarted = new AtomicBoolean();
     private final List<HandshakeCompletedListener> listeners = new CopyOnWriteArrayList<>();
     private final AppInputStream appInput = new AppInputStream();
     private final AppOutputStream appOutput = new AppOutputStream();
@@ -83,7 +88,7 @@ final class HiTlsSocket extends SSLSocket {
     /** Decrypted data the application has not read yet; kept in read mode. */
     private final ByteBuffer appIn = ByteBuffer.allocate(HiTlsSession.APPLICATION_BUFFER_SIZE);
     private volatile boolean handshakeCompleted;
-    private boolean inputEnded;
+    private volatile boolean inputEnded;
     private BiFunction<SSLSocket, List<String>, String> alpnSelector;
 
     /** An unconnected socket, also used for the sockets a server socket accepts. */
@@ -97,20 +102,44 @@ final class HiTlsSocket extends SSLSocket {
     HiTlsSocket(HiTlsContextData context, SSLParametersImpl params, String host, int port,
             InetAddress localAddress, int localPort) throws IOException {
         this(context, params);
-        if (localAddress != null || localPort > 0) {
-            bind(new InetSocketAddress(localAddress, localPort));
+        try {
+            if (localAddress != null || localPort > 0) {
+                bind(new InetSocketAddress(localAddress, localPort));
+            }
+            connect(host != null ? new InetSocketAddress(host, port)
+                : new InetSocketAddress(InetAddress.getByName(null), port));
+        } catch (IOException | RuntimeException e) {
+            // A socket that fails to connect is closed, as java.net.Socket does: the
+            // application never sees it, so no one else will.
+            closeAfterFailedConnect(e);
+            throw e;
         }
-        connect(host != null ? new InetSocketAddress(host, port)
-            : new InetSocketAddress(InetAddress.getByName(null), port));
     }
 
     HiTlsSocket(HiTlsContextData context, SSLParametersImpl params, InetAddress address, int port,
             InetAddress localAddress, int localPort) throws IOException {
         this(context, params);
-        if (localAddress != null || localPort > 0) {
-            bind(new InetSocketAddress(localAddress, localPort));
+        try {
+            if (localAddress != null || localPort > 0) {
+                bind(new InetSocketAddress(localAddress, localPort));
+            }
+            connect(new InetSocketAddress(address, port));
+        } catch (IOException | RuntimeException e) {
+            closeAfterFailedConnect(e);
+            throw e;
         }
-        connect(new InetSocketAddress(address, port));
+    }
+
+    /**
+     * Closes a socket whose constructor is failing. The constructor's own failure is what the
+     * caller sees; a failure of this last-minute close is attached to it rather than lost.
+     */
+    private void closeAfterFailedConnect(Throwable cause) {
+        try {
+            close();
+        } catch (IOException | RuntimeException closeFailure) {
+            cause.addSuppressed(closeFailure);
+        }
     }
 
     /** A socket layered over a connected one. */
@@ -162,12 +191,22 @@ final class HiTlsSocket extends SSLSocket {
         engine.setPeer(address.getHostString(), address.getPort());
     }
 
+    private void checkOpen() throws SocketException {
+        if (closeStarted.get() || isClosed()) {
+            throw new SocketException("Socket is closed");
+        }
+    }
+
+    private void checkConnected() throws SocketException {
+        checkOpen();
+        if (!isConnected()) {
+            throw new SocketException("Socket is not connected");
+        }
+    }
+
     private void prepareStreams() throws IOException {
         if (socketIn != null) {
             return;
-        }
-        if (isClosed()) {
-            throw new SocketException("Socket is closed");
         }
         if (!isConnected()) {
             throw new SocketException("Socket is not connected");
@@ -190,23 +229,28 @@ final class HiTlsSocket extends SSLSocket {
         if (handshakeCompleted) {
             return;
         }
+        if (handshakeLock.isHeldByCurrentThread()) {
+            throw new SSLHandshakeException("Handshake already in progress");
+        }
         handshakeLock.lock();
         try {
             if (handshakeCompleted) {
                 return;
             }
+            checkOpen();
             readLock.lock();
             writeLock.lock();
             try {
                 prepareStreams();
                 engine.beginHandshake();
                 runHandshake();
+                engine.finishSocketHandshake();
                 handshakeCompleted = true;
             } catch (SocketTimeoutException e) {
-                // The handshake can be continued by calling startHandshake again.
+                // A read timeout leaves the handshake resumable. runHandshake aborts timed-out writes.
                 throw e;
             } catch (IOException | RuntimeException e) {
-                abort();
+                abort(e);
                 throw e;
             } finally {
                 writeLock.unlock();
@@ -229,9 +273,16 @@ final class HiTlsSocket extends SSLSocket {
 
     private void runHandshake() throws IOException {
         while (true) {
+            checkOpen();
             HandshakeStatus status = engine.getHandshakeStatus();
             if (status == HandshakeStatus.NEED_WRAP) {
-                flushEngine();
+                try {
+                    flushEngine();
+                } catch (SocketTimeoutException e) {
+                    // A write may have consumed part of the flight. Only reads can be retried.
+                    abort(e);
+                    throw e;
+                }
             } else if (status == HandshakeStatus.NEED_UNWRAP) {
                 SSLEngineResult result = unwrapRecord();
                 if (result == null) {
@@ -244,9 +295,6 @@ final class HiTlsSocket extends SSLSocket {
             } else {
                 break;
             }
-        }
-        if (!engine.isHandshakeFinished()) {
-            throw new SSLHandshakeException("The handshake did not complete");
         }
     }
 
@@ -292,8 +340,11 @@ final class HiTlsSocket extends SSLSocket {
 
     /** Reads more bytes from the transport. Returns false at end of stream. */
     private boolean fillNetworkBuffer() throws IOException {
+        // A reusable transport may carry another protocol immediately after close_notify.
+        int limit = autoClose ? netIn.capacity() : HiTlsEngine.tlsRecordLength(netIn);
         netIn.compact();
         try {
+            Buffers.limit(netIn, limit);
             if (!netIn.hasRemaining()) {
                 throw new SSLException("Record does not fit into the network buffer");
             }
@@ -352,13 +403,14 @@ final class HiTlsSocket extends SSLSocket {
     }
 
     /** Tears the connection down after a failure. */
-    private void abort() {
-        engine.closeOutbound();
-        flushQuietly();
+    private void abort(Throwable failure) {
+        engine.abortSocketHandshake(failure);
         try {
             close();
-        } catch (IOException e) {
-            // the original failure is what matters
+        } catch (IOException | RuntimeException cleanup) {
+            if (failure != cleanup) {
+                failure.addSuppressed(cleanup);
+            }
         }
     }
 
@@ -366,23 +418,16 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public InputStream getInputStream() throws IOException {
-        if (isClosed()) {
-            throw new SocketException("Socket is closed");
-        }
-        if (!isConnected()) {
-            throw new SocketException("Socket is not connected");
+        checkConnected();
+        if (isInputShutdown()) {
+            throw new SocketException("Socket input is shut down");
         }
         return appInput;
     }
 
     @Override
     public OutputStream getOutputStream() throws IOException {
-        if (isClosed()) {
-            throw new SocketException("Socket is closed");
-        }
-        if (!isConnected()) {
-            throw new SocketException("Socket is not connected");
-        }
+        checkConnected();
         return appOutput;
     }
 
@@ -408,12 +453,13 @@ final class HiTlsSocket extends SSLSocket {
             startHandshake();
             readLock.lock();
             try {
-                while (!appIn.hasRemaining()) {
+                while (true) {
+                    checkOpen();
                     if (inputEnded) {
                         return -1;
                     }
-                    if (HiTlsSocket.this.isClosed()) {
-                        throw new SocketException("Socket is closed");
+                    if (appIn.hasRemaining()) {
+                        break;
                     }
                     SSLEngineResult result;
                     try {
@@ -427,10 +473,12 @@ final class HiTlsSocket extends SSLSocket {
                     if (result == null) {
                         // End of stream without close_notify. By default this is reported as a
                         // plain end of stream; with the requireCloseNotify property it is an error.
-                        if (REQUIRE_CLOSE_NOTIFY) {
-                            throw new SSLProtocolException("Remote host terminated the connection");
+                        synchronized (inputShutdownLock) {
+                            if (REQUIRE_CLOSE_NOTIFY && !inputEnded) {
+                                throw new SSLProtocolException("Remote host terminated the connection");
+                            }
+                            inputEnded = true;
                         }
-                        inputEnded = true;
                         try {
                             engine.closeInbound();
                         } catch (SSLException e) {
@@ -461,7 +509,7 @@ final class HiTlsSocket extends SSLSocket {
                 return 0;
             }
             try {
-                return appIn.remaining();
+                return closeStarted.get() || isClosed() || inputEnded ? 0 : appIn.remaining();
             } finally {
                 readLock.unlock();
             }
@@ -532,7 +580,7 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public void close() throws IOException {
-        if (!closed.compareAndSet(false, true)) {
+        if (!closeStarted.compareAndSet(false, true)) {
             return;
         }
         try {
@@ -570,14 +618,24 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public boolean isClosed() {
-        return closed.get() || (underlying != null ? underlying.isClosed() : super.isClosed());
+        // Socket.close() on JDK 8 through 17 calls isClosed() before it closes the transport.
+        return underlying == null ? super.isClosed() : closeStarted.get() || underlying.isClosed();
     }
 
     @Override
     public void shutdownInput() throws IOException {
+        // A blocked reader can see EOF before the transport call returns.
+        synchronized (inputShutdownLock) {
+            checkConnected();
+            if (underlying != null) {
+                underlying.shutdownInput();
+            } else {
+                super.shutdownInput();
+            }
+            inputEnded = true;
+        }
         readLock.lock();
         try {
-            inputEnded = true;
             Buffers.limit(appIn, 0);
             try {
                 engine.closeInbound();
@@ -587,17 +645,13 @@ final class HiTlsSocket extends SSLSocket {
         } finally {
             readLock.unlock();
         }
-        if (underlying != null) {
-            underlying.shutdownInput();
-        } else {
-            super.shutdownInput();
-        }
     }
 
     @Override
     public void shutdownOutput() throws IOException {
         writeLock.lock();
         try {
+            checkConnected();
             engine.closeOutbound();
             if (socketOut != null) {
                 flushEngine();
@@ -821,8 +875,46 @@ final class HiTlsSocket extends SSLSocket {
         return underlying != null ? underlying.isOutputShutdown() : super.isOutputShutdown();
     }
 
+    // Socket gained these methods in Java 9. Keep Java 8 builds and call super on direct sockets.
+    private Object socketOption(String name, MethodType type, Object... args) throws IOException {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        try {
+            if (underlying != null) {
+                return lookup.findVirtual(Socket.class, name, type).bindTo(underlying).invokeWithArguments(args);
+            }
+            return lookup.findSpecial(Socket.class, name, type, HiTlsSocket.class).bindTo(this)
+                .invokeWithArguments(args);
+        } catch (IOException | RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public <T> Socket setOption(SocketOption<T> name, T value) throws IOException {
+        checkOpen();
+        socketOption("setOption", MethodType.methodType(Socket.class, SocketOption.class, Object.class), name, value);
+        return this;
+    }
+
+    public <T> T getOption(SocketOption<T> name) throws IOException {
+        checkOpen();
+        MethodType type = MethodType.methodType(Object.class, SocketOption.class);
+        return name.type().cast(socketOption("getOption", type, name));
+    }
+
+    @SuppressWarnings("unchecked")
+    public Set<SocketOption<?>> supportedOptions() {
+        try {
+            return (Set<SocketOption<?>>) socketOption("supportedOptions", MethodType.methodType(Set.class));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     @Override
     public void setTcpNoDelay(boolean on) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setTcpNoDelay(on);
         } else {
@@ -832,11 +924,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public boolean getTcpNoDelay() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getTcpNoDelay() : super.getTcpNoDelay();
     }
 
     @Override
     public void setSoLinger(boolean on, int linger) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setSoLinger(on, linger);
         } else {
@@ -846,6 +940,7 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public int getSoLinger() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getSoLinger() : super.getSoLinger();
     }
 
@@ -861,11 +956,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public boolean getOOBInline() throws SocketException {
+        checkOpen();
         return false;
     }
 
     @Override
     public void setSoTimeout(int timeout) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setSoTimeout(timeout);
         } else {
@@ -875,11 +972,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public int getSoTimeout() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getSoTimeout() : super.getSoTimeout();
     }
 
     @Override
     public void setSendBufferSize(int size) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setSendBufferSize(size);
         } else {
@@ -889,11 +988,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public int getSendBufferSize() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getSendBufferSize() : super.getSendBufferSize();
     }
 
     @Override
     public void setReceiveBufferSize(int size) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setReceiveBufferSize(size);
         } else {
@@ -903,11 +1004,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public int getReceiveBufferSize() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getReceiveBufferSize() : super.getReceiveBufferSize();
     }
 
     @Override
     public void setKeepAlive(boolean on) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setKeepAlive(on);
         } else {
@@ -917,11 +1020,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public boolean getKeepAlive() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getKeepAlive() : super.getKeepAlive();
     }
 
     @Override
     public void setTrafficClass(int trafficClass) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setTrafficClass(trafficClass);
         } else {
@@ -931,11 +1036,13 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public int getTrafficClass() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getTrafficClass() : super.getTrafficClass();
     }
 
     @Override
     public void setReuseAddress(boolean on) throws SocketException {
+        checkOpen();
         if (underlying != null) {
             underlying.setReuseAddress(on);
         } else {
@@ -945,11 +1052,15 @@ final class HiTlsSocket extends SSLSocket {
 
     @Override
     public boolean getReuseAddress() throws SocketException {
+        checkOpen();
         return underlying != null ? underlying.getReuseAddress() : super.getReuseAddress();
     }
 
     @Override
     public void setPerformancePreferences(int connectionTime, int latency, int bandwidth) {
+        if (closeStarted.get() || isClosed()) {
+            return;
+        }
         if (underlying != null) {
             underlying.setPerformancePreferences(connectionTime, latency, bandwidth);
         } else {

@@ -21,6 +21,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -30,9 +31,12 @@ import java.security.AlgorithmConstraints;
 import java.security.AlgorithmParameters;
 import java.security.CryptoPrimitive;
 import java.security.Key;
-import java.security.Security;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.InvalidParameterSpecException;
+import java.security.spec.PSSParameterSpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -401,6 +405,38 @@ public class HiTlsEngineTest extends BaseTest {
     // ---- client authentication ---------------------------------------------------------------
 
     @Test
+    public void clientCertificateMatchesRequestedSignatureSchemes() throws Exception {
+        assertClientSelectsRsa(new RejectAlgorithms("EC"), TLS12, TLS13, "DTLSv1.2", "DTLSv1.3");
+    }
+
+    @Test
+    public void clientCertificateFallsBackToRsaForIncompatibleCurve() throws Exception {
+        assertClientSelectsRsa(new RejectAlgorithms("ecdsa_secp256r1_sha256"), TLS13, "DTLSv1.3");
+    }
+
+    private static void assertClientSelectsRsa(AlgorithmConstraints constraints, String... protocols) throws Exception {
+        TestPki.Authority issuer = TestPki.intermediate(TestPki.RSA);
+        TestPki.Identity rsa = TestPki.client(TestPki.RSA);
+        TestPki.Identity ec = TestPki.issue(issuer, "client", TestPki.EC, null, null, true);
+        for (String protocol : protocols) {
+            boolean dtls = protocol.startsWith("DTLS");
+            String family = dtls ? "DTLS" : "TLS";
+            SSLContext client = TestPki.hitlsContext(family, TestPki.keyManagers("SunX509", ec, rsa),
+                TestPki.trustRoot());
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.RSA)),
+                TestPki.trustManagers(issuer.certificate));
+            EnginePair pair = dtls ? EnginePair.dtls(client, server) : EnginePair.tls(client, server);
+            pair.client.setEnabledProtocols(new String[] {protocol});
+            pair.server.setNeedClientAuth(true);
+            restrict(pair.server, constraints);
+            pair.handshake();
+            assertArrayEquals(protocol, rsa.chain, pair.server.getSession().getPeerCertificates());
+            assertArrayEquals(protocol, rsa.chain, pair.client.getSession().getLocalCertificates());
+            pair.close(pair.client);
+        }
+    }
+
+    @Test
     public void clientAuthenticationRequired() throws Exception {
         for (String protocol : new String[] {TLS13, TLS12}) {
             for (String keyAlgorithm : new String[] {TestPki.EC, TestPki.RSA}) {
@@ -621,6 +657,80 @@ public class HiTlsEngineTest extends BaseTest {
     }
 
     // ---- sessions ----------------------------------------------------------------------------
+
+    @Test
+    public void applicationDataDoesNotAccessTheSession() throws Exception {
+        EnginePair pair = pair(TLS13);
+        pair.handshake();
+        SSLSession client = pair.client.getSession();
+        SSLSession server = pair.server.getSession();
+        long sent = client.getLastAccessedTime();
+        long received = server.getLastAccessedTime();
+        Thread.sleep(30);
+        assertRoundTrip(pair, 5);
+        assertEquals(sent, client.getLastAccessedTime());
+        assertEquals(received, server.getLastAccessedTime());
+        pair.close(pair.client);
+    }
+
+    @Test
+    public void peerAlgorithmsReflectCertificateRequest() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13, "DTLSv1.2", "DTLSv1.3"}) {
+            boolean dtls = protocol.startsWith("DTLS");
+            String family = dtls ? "DTLS" : "TLS";
+            for (boolean request : new boolean[] {false, true}) {
+                SSLContext clientContext = TestPki.hitlsContext(family, null, TestPki.trustRoot());
+                SSLContext serverContext = TestPki.hitlsContext(family,
+                    TestPki.keyManagers(TestPki.server(TestPki.EC)), TestPki.trustRoot());
+                EnginePair pair = dtls ? EnginePair.dtls(clientContext, serverContext)
+                    : EnginePair.tls(clientContext, serverContext);
+                pair.client.setEnabledProtocols(new String[] {protocol});
+                pair.server.setEnabledProtocols(new String[] {protocol});
+                pair.server.setWantClientAuth(request);
+                pair.handshake();
+                ExtendedSSLSession client = (ExtendedSSLSession) pair.client.getSession();
+                String[] algorithms = client.getPeerSupportedSignatureAlgorithms();
+                assertEquals(protocol, request, Arrays.asList(algorithms).contains("SHA256withECDSA"));
+                if (!request) {
+                    assertEquals(0, algorithms.length);
+                }
+                pair.close(pair.client);
+            }
+        }
+    }
+
+    private static void assertTlsRecords(String protocol, List<byte[]> packets, int limit) {
+        for (byte[] packet : packets) {
+            for (int i = 0; i < packet.length;) {
+                assertTrue(protocol + " split header", packet.length - i >= 5);
+                int size = 5 + ((packet[i + 3] & 255) << 8) + (packet[i + 4] & 255);
+                assertTrue(protocol + " record " + size, size <= limit);
+                i += size;
+                assertTrue(protocol + " split record", i <= packet.length);
+            }
+        }
+    }
+
+    @Test
+    public void maximumPacketSizeLimitsTlsRecords() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            EnginePair pair = pair(protocol);
+            List<byte[]> records = new ArrayList<>();
+            pair.toClient.captureTo(records);
+            pair.toServer.captureTo(records);
+            for (SSLEngine engine : new SSLEngine[] {pair.client, pair.server}) {
+                SSLParameters parameters = engine.getSSLParameters();
+                PlatformApi.setMaximumPacketSize(parameters, 900);
+                org.junit.Assume.assumeTrue(PlatformApi.getMaximumPacketSize(parameters) == 900);
+                engine.setSSLParameters(parameters);
+            }
+            pair.handshake();
+            assertRoundTrip(pair, 4096);
+            assertTlsRecords(protocol, records, 900);
+            assertEquals(900, PlatformApi.getMaximumPacketSize(pair.client.getSSLParameters()));
+            pair.close(pair.client);
+        }
+    }
 
     @Test
     public void sessionResumption() throws Exception {
@@ -954,6 +1064,51 @@ public class HiTlsEngineTest extends BaseTest {
 
     // ---- data transfer -----------------------------------------------------------------------
 
+    private static void assertRecordDoesNotFit(SSLEngine engine, ByteBuffer dst) throws SSLException {
+        ByteBuffer src = ByteBuffer.wrap(new byte[] {1});
+        int start = dst.position();
+        SSLEngineResult result = engine.wrap(src, dst);
+        assertEquals(Status.BUFFER_OVERFLOW, result.getStatus());
+        assertEquals(HandshakeStatus.NEED_WRAP, result.getHandshakeStatus());
+        assertEquals(0, result.bytesConsumed());
+        assertEquals(0, result.bytesProduced());
+        assertEquals(0, src.position());
+        assertEquals(start, dst.position());
+    }
+
+    @Test
+    public void wrapKeepsQueuedRecordsWhenTheFirstDoesNotFit() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            EnginePair pair = pair(protocol);
+            pair.client.beginHandshake();
+            assertRecordDoesNotFit(pair.client, ByteBuffer.allocateDirect(7));
+            pair.handshake();
+            pair.client.closeOutbound();
+            assertRecordDoesNotFit(pair.client, ByteBuffer.wrap(new byte[10], 3, 7));
+            pair.close(pair.client);
+        }
+    }
+
+    @Test
+    public void largeHandshakeProducesOnlyWholeRecordsPerWrap() throws Exception {
+        String[] names = new String[810];
+        Arrays.setAll(names, i -> "server" + i + ".example.org");
+        TestPki.Identity large = TestPki.issue(TestPki.intermediate(TestPki.EC), "localhost", TestPki.EC,
+            names, null, true);
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            EnginePair pair = EnginePair.tls(clientContext(), serverContext(large));
+            pair.client.setEnabledProtocols(new String[] {protocol});
+            List<byte[]> packets = new ArrayList<>();
+            pair.toClient.captureTo(packets);
+            pair.handshake();
+            int limit = pair.server.getSession().getPacketBufferSize();
+            assertTrue(pair.toClient.bytes > limit);
+            assertTlsRecords(protocol, packets, limit);
+            assertRoundTrip(pair, 100);
+            pair.close(pair.client);
+        }
+    }
+
     @Test
     public void largeTransferInBothDirections() throws Exception {
         for (String protocol : new String[] {TLS13, TLS12}) {
@@ -1057,6 +1212,31 @@ public class HiTlsEngineTest extends BaseTest {
         // would stall on BUFFER_UNDERFLOW with a buffer that cannot grow.
         assertTrue("packet buffer " + session.getPacketBufferSize(),
             session.getPacketBufferSize() >= 5 + 16384 + 2048);
+    }
+
+    @Test
+    public void scatteringUnwrapDrainsOneRecordAcrossManyBuffers() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            EnginePair pair = pair(protocol);
+            pair.handshake();
+            for (int count : new int[] {63, 64, 65, 100}) {
+                byte[] data = random(count, 7);
+                ByteBuffer net = ByteBuffer.allocate(pair.client.getSession().getPacketBufferSize());
+                assertEquals(count, pair.client.wrap(ByteBuffer.wrap(data), net).bytesConsumed());
+                net.flip();
+                ByteBuffer[] buffers = new ByteBuffer[count];
+                Arrays.setAll(buffers, i -> ByteBuffer.allocate(1));
+                SSLEngineResult result = pair.server.unwrap(net, buffers);
+                assertEquals(Status.OK, result.getStatus());
+                assertFalse(net.hasRemaining());
+                assertEquals(count, result.bytesProduced());
+                for (int i = 0; i < count; i++) {
+                    assertEquals(data[i], buffers[i].get(0));
+                }
+                assertEquals(0, pair.server.unwrap(net, ByteBuffer.allocate(count)).bytesProduced());
+            }
+            pair.close(pair.client);
+        }
     }
 
     @Test
@@ -1235,6 +1415,38 @@ public class HiTlsEngineTest extends BaseTest {
     }
 
     @Test
+    public void closingDuringHandshakeDiscardsHandshakeSession() throws Exception {
+        for (boolean outbound : new boolean[] {true, false}) {
+            EnginePair pair = pair(TLS13);
+            SSLEngine client = pair.client;
+            client.beginHandshake();
+            pair.flush(client);
+            assertNotNull(client.getHandshakeSession());
+            if (outbound) {
+                client.closeOutbound();
+            } else {
+                assertThrows(SSLException.class, client::closeInbound);
+            }
+            assertNull(client.getHandshakeSession());
+            client.closeOutbound();
+            pair.flush(client);
+            assertEquals(HandshakeStatus.NOT_HANDSHAKING, client.getHandshakeStatus());
+            assertEquals(0, nativeConnection(client));
+        }
+    }
+
+    @Test
+    public void closedInputCannotStartAnImplicitHandshake() throws Exception {
+        SSLEngine engine = pair(TLS13).client;
+        engine.closeInbound();
+        assertThrows(SSLException.class, engine::beginHandshake);
+        SSLEngineResult result = engine.wrap(ByteBuffer.allocate(0), ByteBuffer.allocate(1 << 15));
+        assertEquals(0, result.bytesProduced());
+        assertNull(engine.getHandshakeSession());
+        assertEquals(0, nativeConnection(engine));
+    }
+
+    @Test
     public void closeBeforeHandshake() throws Exception {
         SSLEngine engine = clientContext().createSSLEngine();
         engine.setUseClientMode(true);
@@ -1367,29 +1579,270 @@ public class HiTlsEngineTest extends BaseTest {
     public void disabledAlgorithmsParseNamesCaseAndPattern() {
         DisabledAlgorithms.Parsed parsed =
             DisabledAlgorithms.parse("TLSv1.2, TLS_RSA_*, x25519, RSA keySize < 2048");
-        assertEquals(new HashSet<>(Arrays.asList("TLSV1.2", "TLS_RSA_*", "X25519")), parsed.names);
-        assertEquals(Collections.singletonMap("RSA", 2048), parsed.keySizes);
+        // An exact name is kept in its standard spelling, whatever case the entry uses.
+        assertEquals(new HashSet<>(Arrays.asList("TLSV1.2", "X25519")), parsed.names);
+        // A wildcard entry is a pattern for whole cipher suite names, not a name.
+        assertEquals(1, parsed.patterns.size());
+        assertTrue(parsed.patterns.get(0).matcher("TLS_RSA_WITH_AES_128_GCM_SHA256").matches());
+        assertFalse(parsed.patterns.get(0).matcher("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256").matches());
+        assertFalse(parsed.permitsKey("RSA", 2047));
+        assertTrue(parsed.permitsKey("RSA", 2048));
     }
 
     @Test
-    public void disabledAlgorithmsIncludePullsInAnotherProperty() {
-        String saved = Security.getProperty("hitls.test.disabledAlgorithms");
+    public void disabledAlgorithmsRejectAWildcardOutsideASuiteName() {
         try {
-            Security.setProperty("hitls.test.disabledAlgorithms", "SECP256K1, X448");
-            assertEquals(new HashSet<>(Arrays.asList("SECP256K1", "X448", "TLSV1.1")),
-                DisabledAlgorithms.parse("include hitls.test.disabledAlgorithms, TLSv1.1").names);
-        } finally {
-            Security.setProperty("hitls.test.disabledAlgorithms", saved == null ? "" : saved);
+            DisabledAlgorithms.parse("RSA_*");
+            fail("a wildcard outside a cipher suite name is a configuration error");
+        } catch (IllegalArgumentException e) {
+            // expected, as in SunJSSE
         }
     }
 
     @Test
-    public void jdkDisabledAlgorithmsFiltersNegotiation() throws Exception {
-        String saved = Security.getProperty("jdk.tls.disabledAlgorithms");
+    public void disabledAlgorithmsMatchAWildcardAnywhereInASuiteName() {
+        DisabledAlgorithms.Parsed parsed = DisabledAlgorithms.parse("TLS_*_CBC_*");
+        assertTrue("the pattern matches in the middle of the name",
+            parsed.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"));
+        assertFalse(parsed.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+    }
+
+    @Test
+    public void disabledAlgorithmsMatchSuiteComponents() {
+        // An entry names the parts a suite is built from — the key exchange, the encryption and
+        // the MAC hash — and rules out every suite built from them, as SunJSSE does.
+        DisabledAlgorithms.Parsed dhe = DisabledAlgorithms.parse("DHE");
+        assertTrue(dhe.disablesSuite("TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"));
+        assertFalse("ECDHE is not DHE", dhe.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+        DisabledAlgorithms.Parsed ecdhe = DisabledAlgorithms.parse("ECDHE");
+        assertTrue(ecdhe.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+        assertFalse(ecdhe.disablesSuite("TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"));
+        DisabledAlgorithms.Parsed ecdh = DisabledAlgorithms.parse("ECDH");
+        assertFalse("ECDH does not reach ECDHE, as in SunJSSE",
+            ecdh.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+        DisabledAlgorithms.Parsed sha1 = DisabledAlgorithms.parse("SHA1");
+        assertTrue(sha1.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"));
+        assertFalse(sha1.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"));
+        for (String entry : new String[] {"SHA-1", "HmacSHA1"}) {
+            DisabledAlgorithms.Parsed alias = DisabledAlgorithms.parse(entry);
+            assertTrue("the other spelling of the hash: " + entry,
+                alias.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"));
+        }
+        DisabledAlgorithms.Parsed bulk = DisabledAlgorithms.parse("AES_128_CBC");
+        assertTrue(bulk.disablesSuite("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"));
+        assertFalse(bulk.disablesSuite("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256"));
+        DisabledAlgorithms.Parsed chacha = DisabledAlgorithms.parse("chacha20-poly1305");
+        assertTrue(chacha.disablesSuite("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"));
+    }
+
+    @Test
+    public void aesSuiteNamesDistinguishLegacyCiphersFromTls13() {
+        for (String bits : new String[] {"128", "256"}) {
+            String cipher = "AES_" + bits + "_GCM";
+            String hash = "128".equals(bits) ? "_SHA256" : "_SHA384";
+            String legacy = "TLS_ECDHE_RSA_WITH_" + cipher + hash;
+            String modern = "TLS_" + cipher + hash;
+            assertTrue(DisabledAlgorithms.parse(cipher).disablesSuite(legacy));
+            assertFalse(DisabledAlgorithms.parse(cipher).disablesSuite(modern));
+            for (String suite : new String[] {legacy, modern}) {
+                assertFalse(DisabledAlgorithms.parse("AES_" + bits).disablesSuite(suite));
+                for (String name : new String[] {"AES", "GCM", "NoPadding"}) {
+                    assertTrue(name, DisabledAlgorithms.parse(name).disablesSuite(suite));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void tls12ChecksBothRecordMacAndPrf() {
+        String cbc = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA";
+        assertTrue(DisabledAlgorithms.parse("HmacSHA1").disablesSuite(cbc));
+        for (String name : new String[] {"SHA256", "SHA-256", "HmacSHA256"}) {
+            DisabledAlgorithms.Parsed rules = DisabledAlgorithms.parse(name);
+            assertTrue(name, rules.disablesSuite(cbc));
+            assertTrue(name, rules.disablesSuite("TLS_ECDHE_ECDSA_WITH_AES_256_CCM"));
+            assertFalse(name, rules.disablesSuite("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"));
+        }
+    }
+
+    @Test
+    public void keySizeConditionsReadEveryOperator() {
+        assertEquals("RSA keySize < 2048", false, permitsKeySize("RSA keySize < 2048", 1024));
+        assertEquals(true, permitsKeySize("RSA keySize < 2048", 2048));
+        assertEquals(false, permitsKeySize("RSA keySize <= 2048", 2048));
+        assertEquals(true, permitsKeySize("RSA keySize <= 2048", 2049));
+        assertEquals(true, permitsKeySize("RSA keySize > 2048", 2048));
+        assertEquals(false, permitsKeySize("RSA keySize >= 2048", 4096));
+        assertEquals(false, permitsKeySize("RSA keySize == 2048", 2048));
+        assertEquals(true, permitsKeySize("RSA keySize == 2048", 3072));
+        assertEquals(false, permitsKeySize("RSA keySize != 2048", 3072));
+        assertEquals(true, permitsKeySize("RSA keySize != 2048", 2048));
+    }
+
+    private static boolean permitsKeySize(String entry, int bits) {
+        return DisabledAlgorithms.parse(entry).permitsKey("RSA", bits);
+    }
+
+    @Test
+    public void keySizeConditionsAreConjoinedWithinAnEntry() {
+        assertTrue(permitsKeySize("RSA keySize < 3072 & keySize > 4096", 2048));
+        assertFalse(permitsKeySize("RSA keySize < 3072 & keySize > 1024", 2048));
+        assertFalse(permitsKeySize("RSA keySize < 3072, RSA keySize > 4096", 2048));
+        assertTrue(permitsKeySize("RSA keySize < 3072 & usage TLSClient", 2048));
+        DisabledAlgorithms.Parsed conflicts = DisabledAlgorithms.parse("EC usage TLSServer & usage TLSClient");
+        assertFalse(conflicts.disablesCertificate("EC"));
+    }
+
+    @Test
+    public void denyAfterRestrictsCertificatesFromTheUtcDate() throws Exception {
+        X509Certificate[] chain = TestPki.server(TestPki.RSA).chain;
+        X509Certificate[] anchors = {TestPki.root().certificate};
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
         try {
-            Security.setProperty("jdk.tls.disabledAlgorithms",
-                "TLSv1.2, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, TLS_RSA_*, X25519, RSA keySize < 2048");
-            DisabledAlgorithms.reload();
+            String today = java.time.LocalDate.now(java.time.ZoneOffset.UTC).toString();
+            for (String rule : new String[] {"RSA denyAfter " + today, "RSA keySize < 3072 & denyAfter 2000-01-01",
+                    "SHA256 denyAfter 2000-01-01"}) {
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(rule));
+                assertThrows(rule, CertificateException.class,
+                    () -> DisabledAlgorithms.checkChain(chain, anchors, null));
+            }
+            for (String rule : new String[] {"RSA denyAfter 2099-01-01", "RSA denyAfter 2000-01-01 & keySize < 1024",
+                    "RSA keySize < 3072 & denyAfter 2099-01-01"}) {
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(rule));
+                DisabledAlgorithms.checkChain(chain, anchors, null);
+            }
+            assertThrows(IllegalArgumentException.class, () -> DisabledAlgorithms.parse("RSA denyAfter 2025-02-29"));
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void disabledCurvesApplyToLeafAndIntermediateKeys() throws Exception {
+        X509Certificate[] anchors = {TestPki.root().certificate};
+        X509Certificate[] rsa = TestPki.issue(TestPki.intermediate(TestPki.EC), "test", TestPki.RSA,
+            null, null, true).chain;
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            for (X509Certificate[] chain : new X509Certificate[][] {TestPki.server(TestPki.EC).chain, rsa}) {
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("secp384r1"));
+                DisabledAlgorithms.checkChain(chain, anchors, null);
+                // As in SunJSSE, the curve lookup considers only unconditional names.
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("secp256r1 denyAfter 2000-01-01"));
+                DisabledAlgorithms.checkChain(chain, anchors, null);
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("secp256r1"));
+                assertThrows(CertificateException.class, () -> DisabledAlgorithms.checkChain(chain, anchors, null));
+            }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void aKeySizeConditionDoesNotDisableTheAlgorithm() {
+        // A condition on the key size is not a disable of the name: "RSA keySize == 2048" must not
+        // turn into "no RSA at all", and the suites of an algorithm whose keys are large enough
+        // stay enabled.
+        DisabledAlgorithms.Parsed parsed = DisabledAlgorithms.parse("RSA keySize == 2048");
+        assertTrue(parsed.names.isEmpty());
+        assertFalse(parsed.disables("RSA"));
+        assertFalse(parsed.disablesSuite("TLS_RSA_WITH_AES_128_GCM_SHA256"));
+        assertFalse("a 2048-bit key fails the condition", parsed.permitsKey("RSA", 2048));
+        assertTrue("a larger key passes the condition", parsed.permitsKey("RSA", 3072));
+    }
+
+    @Test
+    public void unknownConditionsFailButCertPathConditionsAreInert() {
+        assertThrows(IllegalArgumentException.class, () -> DisabledAlgorithms.parse("RSA keySize < 1024 & fooBar"));
+        assertThrows(IllegalArgumentException.class, () -> DisabledAlgorithms.parse("foo bar"));
+        DisabledAlgorithms.Parsed parsed = DisabledAlgorithms.parse(
+            "SHA1 usage Unknown, RSA keySize < 3072 & jdkCA, TLSv1.2");
+        assertEquals(new HashSet<>(Arrays.asList("TLSV1.2")), parsed.names);
+        assertEquals(2, parsed.ignored.size());
+        assertFalse(parsed.disables("SHA1"));
+        assertFalse(parsed.disables("RSA"));
+        assertTrue(parsed.permitsKey("RSA", 1024));
+    }
+
+    @Test
+    public void certPathUsagesDoNotRestrictTlsNamesOrKeys() {
+        DisabledAlgorithms.Parsed parsed = DisabledAlgorithms.parse(
+            "SHA1 usage TLSServer, EC keySize < 4096 & usage TLSClient, RSA usage TLSServer & keySize < 3072");
+        assertFalse(parsed.disablesCertificate("SHA1"));
+        assertTrue(parsed.permitsKey("EC", 256));
+        assertTrue(parsed.permitsKey("RSA", 2048));
+    }
+
+    @Test
+    public void signatureScopeAppliesOnlyAsTheLeadingCondition() throws Exception {
+        for (String condition : new String[] {"keySize < 1024", "denyAfter 2099-01-01"}) {
+            String scope = "usage HandshakeSignature";
+            DisabledAlgorithms.Parsed first = DisabledAlgorithms.parse("RSA " + scope + " & " + condition);
+            String[] schemes = first.signatureSchemes(null).handshakeSchemes();
+            assertNotNull(schemes);
+            assertFalse(Arrays.asList(schemes).contains("rsa_pss_rsae_sha256"));
+            assertTrue(Arrays.asList(first.signatureSchemes(null).certificateAlgorithms()).contains("SHA256withRSA"));
+            DisabledAlgorithms.Parsed last = DisabledAlgorithms.parse("RSA " + condition + " & " + scope);
+            assertNull(last.signatureSchemes(null).handshakeSchemes());
+            DisabledAlgorithms.Parsed cert = DisabledAlgorithms.parse("RSA usage CertificateSignature & " + condition);
+            assertFalse(Arrays.asList(cert.signatureSchemes(null).certificateAlgorithms()).contains("SHA256withRSA"));
+        }
+    }
+
+    @Test
+    public void signatureAndCertPathUsagesCannotShareOneCondition() {
+        for (String values : new String[] {"TLSServer HandshakeSignature", "CertificateSignature TLSClient",
+                "TLSServer & HandshakeSignature"}) {
+            assertThrows(IllegalArgumentException.class, () -> DisabledAlgorithms.parse("RSA usage " + values));
+        }
+        DisabledAlgorithms.parse("RSA usage TLSServer & usage HandshakeSignature");
+    }
+
+    @Test
+    public void namedGroupsAreFilteredAfterTheirNamesAreNormalized() throws Exception {
+        // A group cannot slip past the property behind whitespace or another spelling: the
+        // names are normalized first and only then checked.
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("x25519"));
+            SSLEngine engine = clientContext(TestPki.client(TestPki.EC)).createSSLEngine("localhost", 1);
+            engine.setUseClientMode(true);
+            SSLParameters parameters = engine.getSSLParameters();
+            PlatformApi.setNamedGroups(parameters, new String[] {" x25519 ", "X25519", "secp256r1"});
+            engine.setSSLParameters(parameters);
+            // The named-group API of SSLParameters came with Java 20; on an earlier runtime
+            // setNamedGroups above was a no-op and there is no list to read back, so the
+            // normalization-and-filter expectation is only asserted where the API exists.
+            String[] groups = PlatformApi.getNamedGroups(engine.getSSLParameters());
+            if (groups != null) {
+                assertEquals(Collections.singletonList("secp256r1"), Arrays.asList(groups));
+            }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void onlyNamedCurvesCanBeIncludedAndOnlyOnce() {
+        String include = "include jdk.disabled.namedCurves";
+        DisabledAlgorithms.Parsed parsed = DisabledAlgorithms.parse("INCLUDE JDK.DISABLED.NAMEDCURVES",
+            "secp256r1, X9.62 prime192v2");
+        assertTrue(parsed.disables("secp256r1"));
+        assertTrue(parsed.disables("X9.62 prime192v2"));
+        assertThrows(IllegalArgumentException.class, () -> DisabledAlgorithms.parse(include, include));
+        assertThrows(IllegalArgumentException.class,
+            () -> DisabledAlgorithms.parse("include jdk.certpath.disabledAlgorithms"));
+        assertThrows(IllegalArgumentException.class, () -> DisabledAlgorithms.parse("include hitls.test.property"));
+    }
+
+    @Test
+    public void jdkDisabledAlgorithmsFiltersNegotiation() throws Exception {
+        // The parsed property is injected instead of the JVM-wide one being rewritten: a test
+        // must not leave SunJSSE reading a value it cached from a moment inside the test.
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(
+                "TLSv1.2, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, TLS_RSA_*, X25519, RSA keySize < 2048"));
 
             SSLContext clientCtx = clientContext(TestPki.client(TestPki.EC));
             SSLContext serverCtx = serverContext(TestPki.server(TestPki.EC));
@@ -1401,6 +1854,12 @@ public class HiTlsEngineTest extends BaseTest {
             SSLParameters parameters = engine.getSSLParameters();
             parameters.setCipherSuites(new String[] {"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
                 "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_RSA_WITH_AES_128_GCM_SHA256"});
+            String[] before = engine.getEnabledCipherSuites();
+            assertThrows(IllegalArgumentException.class, () -> engine.setSSLParameters(parameters));
+            assertThrows(IllegalArgumentException.class, () -> engine.setEnabledCipherSuites(
+                new String[] {"TLS_RSA_WITH_AES_128_GCM_SHA256"}));
+            assertArrayEquals(before, engine.getEnabledCipherSuites());
+            parameters.setCipherSuites(new String[] {"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"});
             PlatformApi.setNamedGroups(parameters, new String[] {"x25519", "secp256r1"});
             engine.setSSLParameters(parameters);
 
@@ -1437,47 +1896,390 @@ public class HiTlsEngineTest extends BaseTest {
             pair.handshake();
             assertEquals(TLS13, pair.client.getSession().getProtocol());
         } finally {
-            Security.setProperty("jdk.tls.disabledAlgorithms", saved == null ? "" : saved);
-            DisabledAlgorithms.reload();
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void constraintsFilterProtocolsOnEitherPeer() throws Exception {
+        for (boolean client : new boolean[] {true, false}) {
+            EnginePair pair = pair(null);
+            SSLEngine engine = client ? pair.client : pair.server;
+            String[] configured = engine.getEnabledProtocols();
+            restrict(engine, new RejectAlgorithms(TLS13));
+            pair.handshake();
+            assertEquals(TLS12, pair.client.getSession().getProtocol());
+            assertArrayEquals(configured, engine.getEnabledProtocols());
+        }
+    }
+
+    @Test
+    public void constraintsFilterDtlsProtocols() throws Exception {
+        SSLContext client = TestPki.hitlsContext("DTLS", null, TestPki.trustRoot());
+        SSLContext server = TestPki.hitlsContext("DTLS", TestPki.keyManagers(TestPki.server(TestPki.EC)),
+            TestPki.trustRoot());
+        EnginePair pair = EnginePair.dtls(client, server);
+        restrict(pair.client, new RejectAlgorithms("DTLSv1.3"));
+        pair.handshake();
+        assertEquals("DTLSv1.2", pair.client.getSession().getProtocol());
+    }
+
+    @Test
+    public void constraintsApplyWhenAnEarlierConnectionWasUnrestricted() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            SSLContext client = clientContext();
+            SSLContext server = serverContext(TestPki.server(TestPki.EC));
+            EnginePair first = EnginePair.tls(client, server);
+            first.client.setEnabledProtocols(new String[] {protocol});
+            first.handshake();
+            assertRoundTrip(first, 10);
+            first.close(first.client);
+
+            EnginePair second = EnginePair.tls(client, server);
+            second.client.setEnabledProtocols(new String[] {protocol});
+            restrict(second.client, rejectServerKey());
+            SSLException failure = second.handshakeExpectingFailure();
+            assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+            assertFalse(second.client.getSession().isValid());
+        }
+    }
+
+    @Test
+    public void constraintsExcludeHandshakeSignatureSchemes() throws Exception {
+        for (boolean client : new boolean[] {true, false}) {
+            SSLContext clientContext = clientContext();
+            SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+            EnginePair pair = EnginePair.tls(clientContext, serverContext);
+            pair.client.setEnabledProtocols(new String[] {TLS13});
+            restrict(client ? pair.client : pair.server, new RejectAlgorithms("ecdsa_secp256r1_sha256"));
+            pair.handshakeExpectingFailure();
+            EnginePair.tls(clientContext, serverContext).handshake();
+        }
+    }
+
+    @Test
+    public void constraintsCheckSignatureKeysAndCurvesOnEitherPeer() throws Exception {
+        for (String denied : new String[] {"RSA", "EC", "secp256r1"}) {
+            String keyType = "RSA".equals(denied) ? TestPki.RSA : TestPki.EC;
+            for (boolean client : new boolean[] {true, false}) {
+                EnginePair pair = EnginePair.tls(clientContext(), serverContext(TestPki.server(keyType)));
+                pair.client.setEnabledProtocols(new String[] {TLS13});
+                SSLEngine engine = client ? pair.client : pair.server;
+                SSLParameters params = engine.getSSLParameters();
+                // The signing curve must still be checked when key exchange uses X25519.
+                PlatformApi.setNamedGroups(params, new String[] {"x25519"});
+                params.setAlgorithmConstraints(new RejectAlgorithms(denied));
+                engine.setSSLParameters(params);
+                pair.handshakeExpectingFailure();
+            }
+        }
+    }
+
+    @Test
+    public void signatureSchemesDistinguishKeyTypesAndCheckCurveParameters() throws Exception {
+        AlgorithmConstraints reject = new RejectAlgorithms("RSA", "EdDSA") {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String name, AlgorithmParameters params) {
+                if ("EC".equals(name) && primitives.contains(CryptoPrimitive.KEY_AGREEMENT) && params != null) {
+                    try {
+                        return params.getParameterSpec(ECParameterSpec.class).getOrder().bitLength() != 256;
+                    } catch (InvalidParameterSpecException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                return super.permits(primitives, name, params);
+            }
+        };
+        String[] allowed = DisabledAlgorithms.parse("").signatureSchemes(reject).handshakeSchemes();
+        assertNotNull(allowed);
+        List<String> schemes = Arrays.asList(allowed);
+        assertFalse(schemes.contains("rsa_pss_rsae_sha256"));
+        assertFalse(schemes.contains("rsa_pkcs1_sha256"));
+        assertTrue(schemes.contains("rsa_pss_pss_sha256"));
+        assertFalse(schemes.contains("ed25519"));
+        assertFalse(schemes.contains("ecdsa_secp256r1_sha256"));
+        assertTrue(schemes.contains("ecdsa_secp384r1_sha384"));
+    }
+
+    @Test
+    public void signaturePropertyAppliesWithAndWithoutUserConstraints() throws Exception {
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            for (String rule : new String[] {"RSASSA-PSS",
+                    "rsa_pss_rsae_sha256, rsa_pss_rsae_sha384, rsa_pss_rsae_sha512",
+                    "RSA usage HandshakeSignature", "ecdsa_secp256r1_sha256 usage HandshakeSignature"}) {
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(rule));
+                String keyType = rule.startsWith("ecdsa") ? TestPki.EC : TestPki.RSA;
+                for (boolean user : new boolean[] {false, true}) {
+                    EnginePair pair = EnginePair.tls(clientContext(), serverContext(TestPki.server(keyType)));
+                    pair.client.setEnabledProtocols(new String[] {TLS13});
+                    if (user) {
+                        restrict(pair.client, new RejectAlgorithms());
+                        restrict(pair.server, new RejectAlgorithms());
+                    }
+                    pair.handshakeExpectingFailure();
+                }
+            }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void signaturePropertyMatchesComponentsWithoutChangingCertificateRules() throws Exception {
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            DisabledAlgorithms.Parsed rules = DisabledAlgorithms.parse(
+                "SHA-1, SHA224withRSA, secp384r1, SHA256withECDSA usage HandshakeSignature, RSA keySize < 2048");
+            assertTrue(rules.ignored.isEmpty());
+            DisabledAlgorithms.parsedForTest(rules);
+            String[] allowed = rules.signatureSchemes(null).handshakeSchemes();
+            assertNotNull(allowed);
+            List<String> schemes = Arrays.asList(allowed);
+            assertFalse(schemes.contains("rsa_pkcs1_sha1"));
+            assertFalse(schemes.contains("ecdsa_sha1"));
+            assertFalse(schemes.contains("dsa_sha1"));
+            assertFalse(schemes.contains("rsa_pkcs1_sha224"));
+            assertFalse(schemes.contains("ecdsa_secp384r1_sha384"));
+            assertFalse(schemes.contains("ecdsa_secp256r1_sha256"));
+            assertTrue(schemes.contains("ecdsa_secp521r1_sha512"));
+            assertTrue(schemes.contains("rsa_pss_rsae_sha256"));
+            DisabledAlgorithms.checkChain(TestPki.server(TestPki.EC).chain,
+                new X509Certificate[] {TestPki.root().certificate}, null);
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void certificateSignaturesRespectTheSchemeAndUsage() throws Exception {
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            // An RSA server can sign the handshake even if its issuer's ECDSA signature is disabled.
+            for (boolean extended : new boolean[] {false, true}) {
+                TrustManager[] trust = extended ? TestPki.trustRoot() : TestPki.plainTrustManagers(TestPki.trustRoot());
+                for (String rule : new String[] {"ecdsa_secp256r1_sha256", "secp256r1",
+                        "ecdsa_secp256r1_sha256 usage CertificateSignature",
+                        "ecdsa_secp256r1_sha256 usage HandshakeSignature"}) {
+                    DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(rule));
+                    SSLContext client = TestPki.hitlsContext("TLS", null, trust);
+                    EnginePair pair = EnginePair.tls(client, serverContext(TestPki.server(TestPki.RSA)));
+                    pair.client.setEnabledProtocols(new String[] {TLS13});
+                    if (rule.endsWith("HandshakeSignature")) {
+                        pair.handshake();
+                        pair.close(pair.client);
+                    } else {
+                        SSLException error = pair.handshakeExpectingFailure();
+                        assertTrue(rule + ": " + error, hasCause(error, CertificateException.class));
+                    }
+                }
+            }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void signatureCurveSizesAndUsageScopesStaySeparate() throws Exception {
+        DisabledAlgorithms.Parsed rules = DisabledAlgorithms.parse("EC keySize < 384, "
+            + "rsa_pkcs1_sha256 usage CertificateSignature HandshakeSignature, "
+            + "rsa_pkcs1_sha384 usage CertificateSignature, RSA usage TLSClient");
+        String[] allowed = rules.signatureSchemes(null).handshakeSchemes();
+        assertNotNull(allowed);
+        List<String> schemes = Arrays.asList(allowed);
+        assertFalse(schemes.contains("ecdsa_secp256r1_sha256"));
+        assertTrue(schemes.contains("ecdsa_secp384r1_sha384"));
+        assertFalse(schemes.contains("rsa_pkcs1_sha256"));
+        assertTrue(schemes.contains("rsa_pkcs1_sha384"));
+        List<String> certs = Arrays.asList(rules.signatureSchemes(null).certificateAlgorithms());
+        assertFalse(certs.contains("SHA256withRSA"));
+        assertFalse(certs.contains("SHA384withRSA"));
+        assertTrue(certs.contains("SHA512withRSA"));
+    }
+
+    @Test
+    public void constraintsReceivePssParametersAndAllowOtherSchemes() throws Exception {
+        EnginePair pair = pair(TLS13);
+        Set<String> hashes = new HashSet<>();
+        restrict(pair.client, new RejectAlgorithms() {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, AlgorithmParameters params) {
+                if (!"RSASSA-PSS".equals(algorithm) || params == null) {
+                    return true;
+                }
+                try {
+                    hashes.add(params.getParameterSpec(PSSParameterSpec.class).getDigestAlgorithm());
+                } catch (InvalidParameterSpecException e) {
+                    throw new AssertionError(e);
+                }
+                return false;
+            }
+        });
+        pair.handshake();
+        assertEquals(new HashSet<>(Arrays.asList("SHA-256", "SHA-384", "SHA-512")), hashes);
+        assertRoundTrip(pair, 10);
+    }
+
+    @Test
+    public void constraintsFilterSuitesOnEitherPeer() throws Exception {
+        String[] suites = {"TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"};
+        for (boolean client : new boolean[] {true, false}) {
+            EnginePair pair = pair(TLS13);
+            pair.client.setEnabledCipherSuites(suites);
+            pair.server.setEnabledCipherSuites(suites);
+            SSLEngine engine = client ? pair.client : pair.server;
+            restrict(engine, new RejectAlgorithms(suites[0]));
+            pair.handshake();
+            assertEquals(suites[1], pair.client.getSession().getCipherSuite());
+            assertArrayEquals(suites, engine.getEnabledCipherSuites());
+            assertRoundTrip(pair, 10);
+        }
+    }
+
+    @Test
+    public void userConstraintsReceiveWholeSuitesOnly() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            String suite = protocol.equals(TLS13) ? "TLS_AES_128_GCM_SHA256"
+                : "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
+            EnginePair pair = pair(protocol);
+            pair.client.setEnabledCipherSuites(new String[] {suite});
+            for (SSLEngine engine : new SSLEngine[] {pair.client, pair.server}) {
+                restrict(engine, new RejectAlgorithms("AES", "AES/GCM/NoPadding", "AES_128_GCM",
+                    "SHA256", "HmacSHA256", "ECDHE"));
+            }
+            pair.handshake();
+            assertEquals(suite, pair.client.getSession().getCipherSuite());
+            pair.close(pair.client);
+        }
+    }
+
+    @Test
+    public void constraintsCanExcludeAllGroupsOrCiphers() throws Exception {
+        for (String[] rejected : new String[][] {HiTlsNamedGroup.supportedNames(false),
+                {"TLS_AES_128_GCM_SHA256"}}) {
+            SSLEngine engine = pair(TLS13).client;
+            engine.setEnabledCipherSuites(new String[] {"TLS_AES_128_GCM_SHA256"});
+            restrict(engine, new RejectAlgorithms(rejected));
+            try {
+                engine.beginHandshake();
+                fail("No allowed negotiation with " + Arrays.toString(rejected));
+            } catch (SSLHandshakeException e) {
+                assertTrue(e.getMessage(), e.getMessage().contains("AlgorithmConstraints"));
+                assertEquals(0, nativeConnection(engine));
+            }
+        }
+    }
+
+    @Test
+    public void groupConstraintsCheckTheKeyAgreementAndCurveParameters() throws Exception {
+        // Keep the certificate path independent of the P-256 key exchange restriction.
+        TrustManager[] trust = TestPki.trustManagers(TestPki.intermediate(TestPki.RSA).certificate);
+        EnginePair pair = EnginePair.tls(TestPki.hitlsContext("TLS", null, trust),
+            serverContext(TestPki.server(TestPki.RSA)));
+        pair.client.setEnabledProtocols(new String[] {TLS13});
+        restrict(pair.client, new RejectAlgorithms("XDH", "X25519MLKEM768") {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, AlgorithmParameters params) {
+                if ("EC".equals(algorithm) && params != null) {
+                    try {
+                        return params.getParameterSpec(ECParameterSpec.class).getCurve().getField().getFieldSize() > 256;
+                    } catch (InvalidParameterSpecException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                return super.permits(primitives, algorithm, params);
+            }
+        });
+        HelloTrace trace = HelloTrace.attach(pair);
+        pair.handshake();
+        List<String> offered = trace.read().clientHellos.get(0).supportedGroups;
+        assertFalse(offered.toString(), offered.contains("x25519"));
+        assertFalse(offered.toString(), offered.contains("secp256r1"));
+        assertTrue(offered.toString(), offered.contains("secp384r1"));
+    }
+
+    @Test
+    public void constraintsCheckCertificateSignatureWithIssuerKey() throws Exception {
+        SSLContext client = TestPki.hitlsContext("TLS", null, TestPki.plainTrustManagers(TestPki.trustRoot()));
+        EnginePair pair = EnginePair.tls(client, serverContext(TestPki.server(TestPki.EC)));
+        restrict(pair.client, new RejectAlgorithms() {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
+                    AlgorithmParameters parameters) {
+                return !TestPki.root().certificate.getPublicKey().equals(key);
+            }
+        });
+        SSLException failure = pair.handshakeExpectingFailure();
+        assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+    }
+
+    @Test
+    public void constraintsCheckLocalCertificateKey() throws Exception {
+        EnginePair pair = pair(TLS13);
+        restrict(pair.server, rejectServerKey());
+        SSLException failure = pair.handshakeExpectingFailure();
+        assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
+    }
+
+    private static AlgorithmConstraints rejectServerKey() {
+        Key rejected = TestPki.server(TestPki.EC).leaf().getPublicKey();
+        return new RejectAlgorithms() {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
+                return !rejected.equals(key);
+            }
+        };
+    }
+
+    private static void restrict(SSLEngine engine, AlgorithmConstraints constraints) {
+        SSLParameters parameters = engine.getSSLParameters();
+        parameters.setAlgorithmConstraints(constraints);
+        engine.setSSLParameters(parameters);
+    }
+
+    static class RejectAlgorithms implements AlgorithmConstraints {
+        private final List<String> rejected;
+
+        RejectAlgorithms(String... rejected) {
+            this.rejected = Arrays.asList(rejected);
+        }
+
+        @Override
+        public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, AlgorithmParameters parameters) {
+            return !rejected.contains(algorithm);
+        }
+
+        @Override
+        public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
+            return true;
+        }
+
+        @Override
+        public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
+                AlgorithmParameters parameters) {
+            return true;
         }
     }
 
     @Test
     public void algorithmConstraintsRestrictTheServerCertificate() throws Exception {
-        AlgorithmConstraints rejectEc = new AlgorithmConstraints() {
-            @Override
-            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm,
-                    AlgorithmParameters parameters) {
-                return !"EC".equals(algorithm);
-            }
-
-            @Override
-            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
-                    AlgorithmParameters parameters) {
-                return !"EC".equals(algorithm);
-            }
-
-            @Override
-            public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
-                return !"EC".equals(key.getAlgorithm());
-            }
-        };
         SSLContext clientContext = TestPki.hitlsContext("TLS", null,
             TestPki.plainTrustManagers(TestPki.trustRoot()));
         EnginePair pair = EnginePair.tls(clientContext, serverContext(TestPki.server(TestPki.EC)));
         SSLParameters parameters = pair.client.getSSLParameters();
-        parameters.setAlgorithmConstraints(rejectEc);
+        parameters.setAlgorithmConstraints(rejectServerKey());
         pair.client.setSSLParameters(parameters);
         SSLException failure = pair.handshakeExpectingFailure();
         assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
     }
 
     @Test
-    public void keyConstraintChecksEveryKeyUsagePrimitive() throws Exception {
-        // SunJSSE assumes every key usage bit set when the extension is absent, so a constraint
-        // must permit the certificate key for every primitive. Each direction below rejects only
-        // one primitive and must still reject the key: a single-primitive check would let one of
-        // the two through.
+    public void keyConstraintsUseTheKeyUsagePrimitivesOfTheCertificate() throws Exception {
+        // The key of a certificate is checked with the primitives its key usage extension
+        // declares, as SunJSSE's AlgorithmChecker does. The certificates of the server chain
+        // carry digitalSignature and keyCertSign only, so a constraint that rejects
+        // KEY_AGREEMENT alone does not reach their keys and the handshake goes through, while
+        // one that rejects SIGNATURE does not.
         for (final CryptoPrimitive rejected : new CryptoPrimitive[] {CryptoPrimitive.SIGNATURE,
                 CryptoPrimitive.KEY_AGREEMENT}) {
             AlgorithmConstraints constraint = new AlgorithmConstraints() {
@@ -1504,8 +2306,13 @@ public class HiTlsEngineTest extends BaseTest {
             SSLParameters parameters = pair.client.getSSLParameters();
             parameters.setAlgorithmConstraints(constraint);
             pair.client.setSSLParameters(parameters);
-            SSLException failure = pair.handshakeExpectingFailure();
-            assertTrue(rejected + ": " + failure, hasCause(failure, CertificateException.class));
+            if (rejected == CryptoPrimitive.SIGNATURE) {
+                SSLException failure = pair.handshakeExpectingFailure();
+                assertTrue(rejected + ": " + failure, hasCause(failure, CertificateException.class));
+            } else {
+                pair.handshake();
+                assertRoundTrip(pair, 10);
+            }
         }
     }
 
@@ -1514,24 +2321,6 @@ public class HiTlsEngineTest extends BaseTest {
         // The stack wraps a plain trust manager: the manager accepts the chain first, and only
         // then the constraint is applied. The counter proves that order, and the pass without a
         // constraint proves the rejection came from the constraint, not a broken configuration.
-        AlgorithmConstraints rejectEc = new AlgorithmConstraints() {
-            @Override
-            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm,
-                    AlgorithmParameters parameters) {
-                return !"EC".equals(algorithm);
-            }
-
-            @Override
-            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, Key key,
-                    AlgorithmParameters parameters) {
-                return !"EC".equals(algorithm);
-            }
-
-            @Override
-            public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
-                return !"EC".equals(key.getAlgorithm());
-            }
-        };
         TestPki.CountingPlainTrustManager trust =
             new TestPki.CountingPlainTrustManager(TestPki.trustRoot());
         SSLContext clientContext = TestPki.hitlsContext("TLS", null, trust.asArray());
@@ -1539,7 +2328,7 @@ public class HiTlsEngineTest extends BaseTest {
 
         EnginePair pair = EnginePair.tls(clientContext, serverContext);
         SSLParameters parameters = pair.client.getSSLParameters();
-        parameters.setAlgorithmConstraints(rejectEc);
+        parameters.setAlgorithmConstraints(rejectServerKey());
         pair.client.setSSLParameters(parameters);
         SSLException failure = pair.handshakeExpectingFailure();
         assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
@@ -1554,49 +2343,96 @@ public class HiTlsEngineTest extends BaseTest {
 
     @Test
     public void keySizesOfThePropertyHoldForAPlainTrustManager() throws Exception {
-        String saved = Security.getProperty("jdk.tls.disabledAlgorithms");
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
         try {
             SSLContext clientContext = TestPki.hitlsContext("TLS", null,
                 TestPki.plainTrustManagers(TestPki.trustRoot()));
-            SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
-            // The server certificate and the chain above it carry P-256 keys: the entry a stock
-            // property carries ("EC keySize < 224") lets them pass, a higher bar does not.
-            Security.setProperty("jdk.tls.disabledAlgorithms", "EC keySize < 4096");
-            DisabledAlgorithms.reload();
+            // RSA signs the handshake. The P-256 intermediate still has to pass the size check.
+            SSLContext serverContext = serverContext(TestPki.issue(TestPki.intermediate(TestPki.EC),
+                "localhost", TestPki.RSA, null, null, true));
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("EC keySize < 4096"));
             EnginePair pair = EnginePair.tls(clientContext, serverContext);
             SSLException failure = pair.handshakeExpectingFailure();
             assertTrue(failure.toString(), hasCause(failure, CertificateException.class));
 
             // A failed handshake caches nothing, so the pass below starts from a full handshake.
-            Security.setProperty("jdk.tls.disabledAlgorithms", "EC keySize < 224");
-            DisabledAlgorithms.reload();
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("EC keySize < 224"));
             pair = EnginePair.tls(clientContext, serverContext);
             pair.handshake();
         } finally {
-            Security.setProperty("jdk.tls.disabledAlgorithms", saved == null ? "" : saved);
-            DisabledAlgorithms.reload();
+            DisabledAlgorithms.parsedForTest(saved);
         }
     }
 
     @Test
     public void signatureAlgorithmsOfThePropertyHoldForAPlainTrustManager() throws Exception {
-        String saved = Security.getProperty("jdk.tls.disabledAlgorithms");
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
         try {
             SSLContext clientContext = TestPki.hitlsContext("TLS", null,
                 TestPki.plainTrustManagers(TestPki.trustRoot()));
-            SSLContext serverContext = serverContext(TestPki.server(TestPki.EC));
+            SSLContext serverContext = serverContext(TestPki.issue(TestPki.intermediate(TestPki.EC),
+                "localhost", TestPki.RSA, null, null, true));
             // The chain is signed with SHA256withECDSA: an entry that names the whole algorithm
             // rules it out, and so does one that names the hash or the key algorithm alone.
             for (String entry : new String[] {"SHA256withECDSA", "SHA256", "ECDSA"}) {
-                Security.setProperty("jdk.tls.disabledAlgorithms", entry);
-                DisabledAlgorithms.reload();
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(entry));
                 EnginePair pair = EnginePair.tls(clientContext, serverContext);
                 SSLException failure = pair.handshakeExpectingFailure();
                 assertTrue(entry + ": " + failure, hasCause(failure, CertificateException.class));
             }
         } finally {
-            Security.setProperty("jdk.tls.disabledAlgorithms", saved == null ? "" : saved);
-            DisabledAlgorithms.reload();
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void propertyChecksSkipTheChainEndTheTrustManagerVouchesFor() throws Exception {
+        // A chain of an RSA leaf below the EC root: the property's "EC" hits the root only. With
+        // the root among the accepted issuers it is the trust manager's word, not the peer's,
+        // and is not checked; without it, every certificate of the chain is, as in SunJSSE.
+        TestPki.Identity identity = TestPki.issue(TestPki.root(), "anchor-skip", TestPki.RSA, null, null, true);
+        X509Certificate[] chain = {identity.leaf(), TestPki.root().certificate};
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("EC"));
+            DisabledAlgorithms.checkChain(chain, new X509Certificate[] {TestPki.root().certificate},
+                null);
+            try {
+                DisabledAlgorithms.checkChain(chain, new X509Certificate[0], null);
+                fail("the chain end was checked although nothing vouches for it");
+            } catch (CertificateException e) {
+                // expected
+            }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void propertyChecksTheSignatureAndTheKeyOfEveryCheckedCertificate() throws Exception {
+        // The leaf is signed with SHA256withECDSA over an RSA key: an entry may name the whole
+        // signature algorithm, the hash — in either spelling — or the key algorithm of the
+        // signature or of the key itself. The root is among the anchors, so the leaf is what
+        // every entry below has to hit.
+        TestPki.Identity identity = TestPki.issue(TestPki.root(), "anchor-skip", TestPki.RSA, null, null, true);
+        X509Certificate[] chain = {identity.leaf(), TestPki.root().certificate};
+        X509Certificate[] anchors = {TestPki.root().certificate};
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            for (String entry : new String[] {"SHA256withECDSA", "SHA256", "SHA-256", "ECDSA", "RSA"}) {
+                DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(entry));
+                try {
+                    DisabledAlgorithms.checkChain(chain, anchors, null);
+                    fail("the chain was not restricted by the entry: " + entry);
+                } catch (CertificateException e) {
+                    // expected
+                }
+            }
+            // A different signature algorithm leaves the chain alone.
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("SHA256withRSA"));
+            DisabledAlgorithms.checkChain(chain, anchors, null);
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
         }
     }
 
@@ -1607,6 +2443,29 @@ public class HiTlsEngineTest extends BaseTest {
         java.lang.reflect.Field field = HiTlsEngine.class.getDeclaredField("conn");
         field.setAccessible(true);
         return field.getLong(engine);
+    }
+
+    @Test
+    public void invalidationFailurePreservesRecordErrorAndReleasesConnection() throws Exception {
+        EnginePair pair = pair(TLS12);
+        pair.handshake();
+        // Make session removal fail without touching the shared native allocator.
+        Object context = pair.server.getSession().getSessionContext();
+        java.lang.reflect.Field sessions = HiTlsSessionContext.class.getDeclaredField("sessionsById");
+        sessions.setAccessible(true);
+        Object original = sessions.get(context);
+        sessions.set(context, Collections.unmodifiableMap(Collections.emptyMap()));
+        try {
+            pair.server.unwrap(ByteBuffer.allocate(5), ByteBuffer.allocate(1024));
+            fail("Expected an invalid record");
+        } catch (SSLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("Unrecognized TLS record"));
+            assertEquals(1, e.getSuppressed().length);
+            assertTrue(e.getSuppressed()[0] instanceof UnsupportedOperationException);
+            assertEquals(0, nativeConnection(pair.server));
+        } finally {
+            sessions.set(context, original);
+        }
     }
 
     @Test
@@ -1634,6 +2493,7 @@ public class HiTlsEngineTest extends BaseTest {
             nativeConnection(pair.client));
         assertFalse("the close_notify is still to be sent", pair.client.isOutboundDone());
         assertEquals(HandshakeStatus.NEED_WRAP, pair.client.getHandshakeStatus());
+        assertRecordDoesNotFit(pair.client, ByteBuffer.allocate(7));
         SSLEngineResult result = pair.wrap(pair.client, ByteBuffer.allocate(0));
         assertTrue("the close_notify must still come out of wrap", result.bytesProduced() > 0);
         assertEquals(Status.CLOSED, result.getStatus());
