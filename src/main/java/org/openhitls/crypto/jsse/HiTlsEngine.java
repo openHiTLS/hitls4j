@@ -154,6 +154,7 @@ final class HiTlsEngine extends SSLEngine {
 
     HiTlsEngine(HiTlsContextData context, SSLParametersImpl params, String peerHost, int peerPort) {
         super(peerHost, peerPort);
+        NativeCleanup.drainIfWorkerUnavailable();
         this.context = context;
         this.params = params;
         this.dtls = context.dtls;
@@ -1481,28 +1482,38 @@ final class HiTlsEngine extends SSLEngine {
             }
             // Only (D)TLS 1.3 binds an ECDSA signature scheme to a particular curve.
             PublicKey key = chain[0].getPublicKey();
-            if (HiTlsProtocol.is13(handshakeSession.getProtocol()) && key instanceof ECPublicKey
-                    && !HiTlsSignatureScheme.supportsClientCurve(schemes, (ECPublicKey) key)) {
-                if (!types.remove("EC")) {
-                    return;
-                }
-                continue;
+            boolean wrongCurve = HiTlsProtocol.is13(handshakeSession.getProtocol()) && key instanceof ECPublicKey
+                && !HiTlsSignatureScheme.supportsClientCurve(schemes, (ECPublicKey) key);
+            if (!wrongCurve && installIdentity(keyManager, alias, chain) != IdentityStatus.RESTRICTED) {
+                return;
             }
-            installIdentity(keyManager, alias, chain);
-            return;
+            // Retry only while the key manager honors the remaining types.
+            String type = key instanceof ECPublicKey ? "EC" : key.getAlgorithm();
+            if (!types.remove(type)) {
+                return;
+            }
+            if ("EdDSA".equals(type) || "Ed25519".equals(type)) {
+                types.remove("EdDSA");
+                types.remove("Ed25519");
+            }
         }
     }
 
-    /** Hands the chain and key of an alias to the stack. */
-    private void installIdentity(X509KeyManager keyManager, String alias, X509Certificate[] chain) throws SSLException {
+    private enum IdentityStatus { INSTALLED, RESTRICTED, UNAVAILABLE }
+
+    private IdentityStatus installIdentity(X509KeyManager keyManager, String alias, X509Certificate[] chain)
+            throws SSLException {
         try {
             DisabledAlgorithms.checkConstraints(chain, null, constraints);
         } catch (CertificateException e) {
+            if (params.clientMode && e instanceof DisabledAlgorithms.ConstraintViolation) {
+                return IdentityStatus.RESTRICTED;
+            }
             throw new SSLException("Certificate chain of alias '" + alias + "' is restricted", e);
         }
         PrivateKey key = keyManager.getPrivateKey(alias);
         if (chain == null || chain.length == 0 || key == null) {
-            return;
+            return IdentityStatus.UNAVAILABLE;
         }
         byte[] encodedKey = key.getEncoded();
         if (encodedKey == null || !"PKCS#8".equalsIgnoreCase(key.getFormat())) {
@@ -1516,6 +1527,7 @@ final class HiTlsEngine extends SSLEngine {
             }
             TlsNative.connSetCertificate(conn, encodedChain, encodedKey);
             identities.add(new Identity(chain.clone(), encodedChain[0]));
+            return IdentityStatus.INSTALLED;
         } catch (CertificateException e) {
             throw new SSLException("Cannot encode the certificate chain of alias '" + alias + "'", e);
         } finally {

@@ -34,15 +34,13 @@ import java.util.function.LongConsumer;
  * reference to the owner: a registration keeps its owner weakly reachable, and a strong one
  * would keep it alive forever. {@code TlsNative::connFree} and friends have that shape.</p>
  *
- * <p>The worker is a daemon thread that outlives interrupts: the native state it guards leaks
- * for good if it stops, and nothing it does depends on being responsive to one. A container
- * that interrupts or fails to start it does not end reclamation: every
- * {@link #register registration} drains the queue once as well, so the work continues on the
- * threads that keep creating connections. As with finalizers, native state that is still
- * owned when the JVM exits is released by the process ending, not by a last round of
- * cleanup.</p>
+ * <p>The daemon worker survives interrupts. If it cannot run, new engines drain the queue
+ * before taking any engine or session lock. A registration may already hold one of those
+ * locks, so it must never run another owner's cleanup.</p>
  */
 final class NativeCleanup {
+    private static volatile boolean workerUnavailable;
+
     private NativeCleanup() {
     }
 
@@ -65,8 +63,13 @@ final class NativeCleanup {
         if (handle != 0) {
             Registration.PENDING.add(registration);
         }
-        Registration.drainQueue();
         return registration;
+    }
+
+    static void drainIfWorkerUnavailable() {
+        if (workerUnavailable) {
+            Registration.drainQueue();
+        }
     }
 
     /** One native handle, freed when the object that owned it is gone. */
@@ -108,18 +111,22 @@ final class NativeCleanup {
          * root group with no context class loader: whichever application happens to create
          * the first connection must not be pinned by a thread that never exits. If it
          * cannot start — the thread limit, an out of memory — the class stays usable, and
-         * the registrations themselves do the work, in {@link #register}.
+         * new engines do the work in {@link NativeCleanup#drainIfWorkerUnavailable()}.
          */
         private static void startWorker() {
             try {
-                Thread worker = new Thread(rootGroup(), Registration::drainForever,
-                    "hitls4j-native-cleanup");
+                Thread worker = new Thread(rootGroup(), () -> {
+                    try {
+                        drainForever();
+                    } finally {
+                        workerUnavailable = true;
+                    }
+                }, "hitls4j-native-cleanup");
                 worker.setDaemon(true);
                 worker.setContextClassLoader(null);
                 worker.start();
             } catch (Throwable e) {
-                // Without the worker, register() picks up the work; there is no one to
-                // report to, and throwing here would make the class unusable for good.
+                workerUnavailable = true;
             }
         }
 
@@ -149,10 +156,6 @@ final class NativeCleanup {
             }
         }
 
-        /**
-         * The worker's loop without the blocking wait, for the registering threads: covers
-         * a worker that could not start, or one that a container has stopped.
-         */
         private static void drainQueue() {
             Registration registration;
             while ((registration = (Registration) QUEUE.poll()) != null) {

@@ -30,12 +30,15 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.security.AlgorithmParameters;
 import java.security.KeyManagementException;
 import java.security.KeyStore;
 import java.security.NoSuchAlgorithmException;
 import java.security.Provider;
 import java.security.Security;
 import java.security.cert.CertificateException;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1204,13 +1207,27 @@ public class HiTlsContextTest extends BaseTest {
     public void providerAheadOfTheJdkProviders() throws Exception {
         TestPki.Identity identity = TestPki.server(TestPki.EC);
         TestPki.Identity clientIdentity = TestPki.client(TestPki.RSA);
+        String curve = "X9.62 prime192v2";
+        AlgorithmParameters parameters = AlgorithmParameters.getInstance("EC", "SunEC");
+        parameters.init(new ECGenParameterSpec(curve));
+        ECParameterSpec spec = parameters.getParameterSpec(ECParameterSpec.class);
         Provider provider = Security.getProvider(HITLS);
+        Provider[] before = Security.getProviders();
+        int originalPosition = Arrays.asList(before).indexOf(provider) + 1;
+        Provider originalTls = SSLContext.getInstance("TLS").getProvider();
         Security.removeProvider(HITLS);
-        Security.insertProviderAt(provider, 1);
         try {
+            Security.insertProviderAt(provider, 1);
             assertSame(provider, SSLContext.getInstance("TLS").getProvider());
             assertSame(provider, SSLContext.getInstance("TLSv1.3").getProvider());
             assertSame(provider, SSLContext.getInstance("DTLS").getProvider());
+
+            DisabledAlgorithms.Parsed curves = DisabledAlgorithms.parse("include jdk.disabled.namedCurves",
+                "X9.62 c2tnb191v1, " + curve + ", Unavailable Curve");
+            assertTrue(curves.disables("X9.62 c2tnb191v1"));
+            assertTrue(curves.disables("Unavailable Curve"));
+            assertFalse(curves.permitsCurve(spec));
+            assertFalse(DisabledAlgorithms.parse(curve).permitsCurve(spec));
 
             // Key stores, key managers and trust managers are the JDK's, built while this provider is asked
             // first for every algorithm they need.
@@ -1230,8 +1247,9 @@ public class HiTlsContextTest extends BaseTest {
             }
         } finally {
             Security.removeProvider(HITLS);
-            Security.addProvider(provider);
+            Security.insertProviderAt(provider, originalPosition);
         }
-        assertNotSame(provider, SSLContext.getInstance("TLS").getProvider());
+        assertArrayEquals(before, Security.getProviders());
+        assertSame(originalTls, SSLContext.getInstance("TLS").getProvider());
     }
 }
