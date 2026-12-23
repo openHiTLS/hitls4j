@@ -31,8 +31,13 @@ import java.security.AlgorithmConstraints;
 import java.security.AlgorithmParameters;
 import java.security.CryptoPrimitive;
 import java.security.Key;
+import java.security.KeyFactory;
+import java.security.KeyPairGenerator;
+import java.security.PublicKey;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.DSAPublicKey;
+import java.security.spec.DSAPublicKeySpec;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.InvalidParameterSpecException;
 import java.security.spec.PSSParameterSpec;
@@ -412,6 +417,54 @@ public class HiTlsEngineTest extends BaseTest {
     @Test
     public void clientCertificateFallsBackToRsaForIncompatibleCurve() throws Exception {
         assertClientSelectsRsa(new RejectAlgorithms("ecdsa_secp256r1_sha256"), TLS13, "DTLSv1.3");
+    }
+
+    private static EnginePair withRestrictedClientKey(String protocol, TestPki.Identity... identities) {
+        boolean dtls = protocol.startsWith("DTLS");
+        String family = dtls ? "DTLS" : "TLS";
+        SSLContext client = TestPki.hitlsContext(family, TestPki.keyManagers("SunX509", identities),
+            TestPki.trustRoot());
+        SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+            TestPki.trustRoot());
+        EnginePair pair = dtls ? EnginePair.dtls(client, server) : EnginePair.tls(client, server);
+        pair.client.setEnabledProtocols(new String[] {protocol});
+        restrict(pair.client, rejectKey(identities[0].leaf().getPublicKey()));
+        return pair;
+    }
+
+    @Test
+    public void restrictedClientCertificateIsOmitted() throws Exception {
+        TestPki.Identity rsa = TestPki.client(TestPki.RSA);
+        for (String protocol : new String[] {TLS12, TLS13, "DTLSv1.2", "DTLSv1.3"}) {
+            EnginePair pair = withRestrictedClientKey(protocol, rsa);
+            pair.server.setWantClientAuth(true);
+            pair.handshake();
+            assertNull(protocol, pair.client.getSession().getLocalCertificates());
+            assertNull(protocol, pair.client.getSession().getLocalPrincipal());
+            assertThrows(SSLPeerUnverifiedException.class, () -> pair.server.getSession().getPeerCertificates());
+            assertRoundTrip(pair, 100);
+            pair.close(pair.client);
+
+            EnginePair required = withRestrictedClientKey(protocol, rsa);
+            required.server.setNeedClientAuth(true);
+            SSLException failure = required.handshakeExpectingFailure();
+            assertTrue(protocol, failure instanceof SSLHandshakeException);
+            SSLException alert = required.deliverAlert(required.server);
+            assertTrue(alert.getMessage(), alert.getMessage().contains("received alert"));
+        }
+    }
+
+    @Test
+    public void restrictedClientKeyFallsBackToAnotherKeyType() throws Exception {
+        TestPki.Identity rsa = TestPki.client(TestPki.RSA);
+        for (String protocol : new String[] {TLS12, TLS13, "DTLSv1.2", "DTLSv1.3"}) {
+            EnginePair pair = withRestrictedClientKey(protocol, TestPki.client(TestPki.EC), rsa);
+            pair.server.setNeedClientAuth(true);
+            pair.handshake();
+            assertArrayEquals(protocol, rsa.chain, pair.server.getSession().getPeerCertificates());
+            assertArrayEquals(protocol, rsa.chain, pair.client.getSession().getLocalCertificates());
+            pair.close(pair.client);
+        }
     }
 
     private static void assertClientSelectsRsa(AlgorithmConstraints constraints, String... protocols) throws Exception {
@@ -2222,7 +2275,10 @@ public class HiTlsEngineTest extends BaseTest {
     }
 
     private static AlgorithmConstraints rejectServerKey() {
-        Key rejected = TestPki.server(TestPki.EC).leaf().getPublicKey();
+        return rejectKey(TestPki.server(TestPki.EC).leaf().getPublicKey());
+    }
+
+    private static AlgorithmConstraints rejectKey(Key rejected) {
         return new RejectAlgorithms() {
             @Override
             public boolean permits(Set<CryptoPrimitive> primitives, Key key) {
@@ -2380,6 +2436,36 @@ public class HiTlsEngineTest extends BaseTest {
                 SSLException failure = pair.handshakeExpectingFailure();
                 assertTrue(entry + ": " + failure, hasCause(failure, CertificateException.class));
             }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void dsaKeySizeIsUnknownWithoutParameters() throws Exception {
+        TestPki.Authority issuer = TestPki.root();
+        KeyFactory factory = KeyFactory.getInstance("DSA", "SUN");
+        DSAPublicKey key = (DSAPublicKey) KeyPairGenerator.getInstance("DSA", factory.getProvider())
+            .generateKeyPair().getPublic();
+        PublicKey keyWithoutParams = factory.generatePublic(new DSAPublicKeySpec(key.getY(), null, null, null));
+        long start = issuer.certificate.getNotBefore().getTime();
+        long end = issuer.certificate.getNotAfter().getTime();
+        X509Certificate leaf = TestPki.issueCertificate("dsa", key, issuer.name,
+            issuer.keyPair.getPrivate(), false, null, null, start, end);
+        X509Certificate leafWithoutParams = TestPki.issueCertificate("dsa", keyWithoutParams, issuer.name,
+            issuer.keyPair.getPrivate(), false, null, null, start, end);
+        assertNull(((DSAPublicKey) leafWithoutParams.getPublicKey()).getParams());
+
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            int bits = key.getParams().getP().bitLength();
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("DSA keySize <= " + bits));
+            DisabledAlgorithms.checkChain(new X509Certificate[] {leafWithoutParams}, null, null);
+            assertThrows(CertificateException.class,
+                () -> DisabledAlgorithms.checkChain(new X509Certificate[] {leaf}, null, null));
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("DSA"));
+            assertThrows(CertificateException.class,
+                () -> DisabledAlgorithms.checkChain(new X509Certificate[] {leafWithoutParams}, null, null));
         } finally {
             DisabledAlgorithms.parsedForTest(saved);
         }

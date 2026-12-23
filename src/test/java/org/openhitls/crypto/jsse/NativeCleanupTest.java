@@ -122,6 +122,42 @@ public class NativeCleanupTest {
         assertTrue("the free ran without holding the owner's lock", ranUnderLock.get());
     }
 
+    @Test
+    public void registeringUnderOneLockDoesNotAcquireAnotherOwnersLock() throws Exception {
+        Object first = new Object();
+        Object second = new Object();
+        CountDownLatch busy = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CountDownLatch freed = new CountDownLatch(1);
+        AtomicBoolean nested = new AtomicBoolean();
+        NativeCleanup.Registration pending = NativeCleanup.register(this, 1, handle -> {
+            nested.set(Thread.holdsLock(first));
+            freed.countDown();
+        }, second);
+
+        // Keep the worker busy so the next registration sees a queued handle from another context.
+        NativeCleanup.Registration blocker = NativeCleanup.register(this, 2, handle -> {
+            busy.countDown();
+            try {
+                resume.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            assertTrue(blocker.enqueue());
+            assertTrue(busy.await(10, TimeUnit.SECONDS));
+            assertTrue(pending.enqueue());
+            synchronized (first) {
+                NativeCleanup.register(this, 3, ignored -> {}, first).cancel();
+            }
+        } finally {
+            resume.countDown();
+        }
+        assertTrue(freed.await(10, TimeUnit.SECONDS));
+        assertFalse("registration nested the two context locks", nested.get());
+    }
+
     // ---- helpers -----------------------------------------------------------------------------
 
     private static Thread worker() throws InterruptedException {

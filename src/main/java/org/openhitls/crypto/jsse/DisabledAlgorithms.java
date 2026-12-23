@@ -21,10 +21,13 @@ import java.security.AlgorithmConstraints;
 import java.security.AlgorithmParameters;
 import java.security.CryptoPrimitive;
 import java.security.GeneralSecurityException;
+import java.security.Provider;
+import java.security.ProviderException;
 import java.security.PublicKey;
 import java.security.Security;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.DSAParams;
 import java.security.interfaces.DSAPublicKey;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
@@ -128,7 +131,7 @@ final class DisabledAlgorithms {
         private final Set<String> handshakeSignatures;
         private final Set<String> certificateSignatures;
         private final Map<String, List<CertificateRule>> rules;
-        private final List<ECParameterSpec> curves = new ArrayList<>();
+        private final List<ECParameterSpec> curves;
         private volatile HiTlsSignatureScheme.Selection defaultSignatures;
 
         Parsed(Builder builder) {
@@ -138,14 +141,7 @@ final class DisabledAlgorithms {
             handshakeSignatures = builder.handshakeSignatures;
             certificateSignatures = builder.certificateSignatures;
             rules = builder.rules;
-            names.forEach(this::addCurve);
-        }
-
-        private void addCurve(String name) {
-            ECParameterSpec curve = curveParameters(name);
-            if (curve != null) {
-                curves.add(curve);
-            }
+            curves = builder.curves;
         }
 
         boolean permitsCurve(ECParameterSpec key) {
@@ -314,14 +310,20 @@ final class DisabledAlgorithms {
         if (ECCurveRegistry.getOid(name) != null) {
             return ECCurveRegistry.getNamedCurve(name);
         }
-        // The runtime can recognize certificate curves outside our key exchange groups.
-        try {
-            AlgorithmParameters ec = AlgorithmParameters.getInstance("EC");
-            ec.init(new ECGenParameterSpec(name));
-            return ec.getParameterSpec(ECParameterSpec.class);
-        } catch (GeneralSecurityException e) {
-            return null;
+        // A provider ahead of the JDK's may support only a subset of its curves.
+        for (Provider provider : Security.getProviders()) {
+            try {
+                if (provider.getService("AlgorithmParameters", "EC") == null) {
+                    continue;
+                }
+                AlgorithmParameters ec = AlgorithmParameters.getInstance("EC", provider);
+                ec.init(new ECGenParameterSpec(name));
+                return ec.getParameterSpec(ECParameterSpec.class);
+            } catch (GeneralSecurityException | ProviderException e) {
+                // Another provider may recognize this name.
+            }
         }
+        return null;
     }
 
     static Parsed parse(String value) {
@@ -330,21 +332,31 @@ final class DisabledAlgorithms {
 
     static Parsed parse(String value, String namedCurves) {
         Builder builder = new Builder();
-        collect(value, builder, namedCurves == null ? "" : namedCurves);
-        return builder.build();
-    }
-
-    private static void collect(String value, Builder builder, String namedCurves) {
-        if (value == null || value.isEmpty()) {
-            return;
+        if (value == null) {
+            return builder.build();
         }
         for (String part : value.split(",")) {
             String entry = part.trim();
-            if (namedCurves != null && ("include " + NAMED_CURVES).equalsIgnoreCase(entry)) {
-                collect(namedCurves, builder, null);
+            if (("include " + NAMED_CURVES).equalsIgnoreCase(entry)) {
+                includeNamedCurves(namedCurves, builder);
             } else if (!entry.isEmpty()) {
                 parseEntry(entry, builder);
             }
+        }
+        return builder.build();
+    }
+
+    private static void includeNamedCurves(String value, Builder builder) {
+        if (value == null) {
+            return;
+        }
+        for (String part : value.split(",")) {
+            String name = part.trim();
+            if ("include".equalsIgnoreCase(name.split("\\s+", 2)[0])) {
+                throw new IllegalArgumentException("Nested include in " + NAMED_CURVES);
+            }
+            // Names may contain spaces even when no installed provider knows the curve.
+            builder.name(name);
         }
     }
 
@@ -514,6 +526,15 @@ final class DisabledAlgorithms {
         return last >= 0 && anchors != null && Arrays.asList(anchors).contains(chain[last]) ? last - 1 : last;
     }
 
+    /** An explicit rejection by the application allows a client to try another identity. */
+    static final class ConstraintViolation extends CertificateException {
+        private static final long serialVersionUID = 1L;
+
+        ConstraintViolation(String message) {
+            super(message);
+        }
+    }
+
     static void checkConstraints(X509Certificate[] chain, X509Certificate[] anchors,
             AlgorithmConstraints constraints) throws CertificateException {
         if (constraints == null || chain == null) {
@@ -526,12 +547,12 @@ final class DisabledAlgorithms {
             PublicKey issuer = i + 1 < chain.length ? chain[i + 1].getPublicKey() : issuerKey(cert, anchors);
             if (!constraints.permits(SIGNATURE_ONLY, signature, parameters)
                     || (issuer != null && !constraints.permits(SIGNATURE_ONLY, signature, issuer, parameters))) {
-                throw new CertificateException("Certificate signature restricted by AlgorithmConstraints: "
+                throw new ConstraintViolation("Certificate signature restricted by AlgorithmConstraints: "
                     + signature);
             }
             PublicKey key = cert.getPublicKey();
             if (!constraints.permits(keyPrimitives(cert), key)) {
-                throw new CertificateException("Certificate key restricted by AlgorithmConstraints: "
+                throw new ConstraintViolation("Certificate key restricted by AlgorithmConstraints: "
                     + key.getAlgorithm());
             }
         }
@@ -710,6 +731,7 @@ final class DisabledAlgorithms {
     /** Builds one {@link Parsed} while the entries are read. */
     private static final class Builder {
         private final Set<String> names = new HashSet<>();
+        private final List<ECParameterSpec> curves = new ArrayList<>();
         private final Set<String> handshakeSignatures = new HashSet<>();
         private final Set<String> certificateSignatures = new HashSet<>();
         private final Map<String, List<CertificateRule>> rules = new HashMap<>();
@@ -760,6 +782,11 @@ final class DisabledAlgorithms {
                 return;
             }
             names.add(upper);
+            // SunEC on Java 8 and 11 needs the original spelling for parameter lookup.
+            ECParameterSpec curve = curveParameters(algorithm);
+            if (curve != null) {
+                curves.add(curve);
+            }
         }
 
         Parsed build() {
@@ -781,7 +808,8 @@ final class DisabledAlgorithms {
             return ((ECPublicKey) key).getParams().getCurve().getField().getFieldSize();
         }
         if (key instanceof DSAPublicKey) {
-            return ((DSAPublicKey) key).getParams().getP().bitLength();
+            DSAParams params = ((DSAPublicKey) key).getParams();
+            return params == null ? -1 : params.getP().bitLength();
         }
         try {
             Method getParams = key.getClass().getMethod("getParams");
