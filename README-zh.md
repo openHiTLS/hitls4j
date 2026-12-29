@@ -590,12 +590,16 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - 在 Java 20 及以上版本，`getSupportedSSLParameters().getNamedGroups()` 列出当前构建对该协议族支持的组。
   `jdk.tls.disabledAlgorithms` 禁用的组仍保留在支持列表中，但会从
   `getSSLParameters().getNamedGroups()` 返回的启用列表中移除。
+- 命名组按组名、算法族（`EC`、`XDH`、`DH` 或 `DiffieHellman`）和密钥长度过滤。
+  例如，`DH keySize < 3072` 会排除 `ffdhe2048`。混合组还会检查经典算法分量、
+  `ML-KEM` 及其参数集（如 `ML-KEM-768`）。
 - 名称匹配不区分大小写。未知名称、另一协议族的名称以及重复项会被忽略。若列表最终不包含任何组，握手会在开始前失败。
 - 系统属性在创建引擎、套接字或服务器套接字时读取，因此可在运行时更改。空值表示使用默认值。
 - 客户端为其第一个组发送密钥共享。如果该组是混合组，它还会为其第一条椭圆曲线添加一个密钥共享，从而在与缺少混合组的服务器通信时节省一次往返。
 - 服务器按照其列表中组的种类（混合、椭圆曲线、有限域）顺序处理：它选择与客户端共同拥有的第一种类型，即使这需要 HelloRetryRequest；在该类型内，它优先选择客户端已发送密钥共享的组。因此，只要客户端支持，排在经典组之前的混合组就会被选中。在剩余的组中，由服务器的顺序决定；如果设置了
   `SSLParameters.setUseCipherSuitesOrder(false)`，则由客户端的顺序决定。
-- 在 (D)TLS 1.2 中，组就是 ECDHE 密码套件的曲线，客户端的列表还限制了服务器可以出示的 ECDSA 证书的曲线。DHE 和 RSA 密码套件不需要组。对于 (D)TLS 1.2，没有曲线的列表会排除 ECDHE 套件；对于 (D)TLS 1.3，没有组的列表会排除该版本；另一版本仍然可用。仅启用 (D)TLS 1.3 可强制使用列表中的组。
+- (D)TLS 1.2 仅使用 ECDHE 套件，需要至少一条可用曲线。客户端的列表还限制服务端 ECDSA 证书的曲线。
+  (D)TLS 1.3 也可使用有限域组或混合组。没有适用组的版本不参与协商。
 
 ### JSSE 说明和限制
 
@@ -611,7 +615,7 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - 没有对端 close_notify 的流结束默认按正常结束上报。将系统属性
   `com.sun.net.ssl.requireCloseNotify` 设为 `true` 后，改为抛出 `SSLProtocolException`。该属性在类加载时
   读取一次，仅对 `SSLSocket` 生效；`SSLEngine` 使用者通过 `closeInbound()` 自行判断。
-- 安全属性 `jdk.tls.disabledAlgorithms` 过滤可启用的协议、命名组和密码套件。只有禁用的套件也会移出支持列表。
+- 安全属性 `jdk.tls.disabledAlgorithms` 过滤可启用的协议、命名组和可协商的密码套件。禁用的套件也会移出默认列表和支持列表。
   同名的 `-D` 系统属性无效。规则可指定套件组成部分，如 `DHE`、`AES_128_CBC`、`SHA1`，
   也可用 `TLS_RSA_*`、`TLS_*_CBC_*` 等模式匹配套件。带通配符的模式必须以 `TLS_` 开头，否则首次使用时
   会抛出 `ExceptionInInitializerError`。TLS 1.2 的 `CBC_SHA` 套件同时检查记录 MAC 使用的 SHA-1
@@ -620,15 +624,18 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   若链尾证书是信任管理器列出的信任锚，则跳过该证书。禁用曲线时应单独列出曲线名，例如 `secp256r1`。
   `keySize` 支持 `<`、`<=`、`>`、`>=`、`==` 和 `!=`。
   `denyAfter YYYY-MM-DD` 从指定日期的 UTC 零时起生效。以 `&` 连接的密钥长度和日期条件必须全部满足，逗号分隔的规则独立生效。
-  `include jdk.disabled.namedCurves` 只展开一层。未知条件关键字会导致首次初始化失败。
+  `include jdk.disabled.namedCurves` 只展开一层。两个属性的整个列表均可用一对双引号包裹。
+  规则中的 `curveSM2` 和 `sm2p256v1` 指同一条曲线。未知条件关键字会导致首次初始化失败。
   `jdkCA`、`usage TLSServer` 和 `usage TLSClient` 属于证书路径约束，在此属性中不限制证书密钥。
   如需按客户端或服务端限制证书，请在 `jdk.certpath.disabledAlgorithms` 中配置。
-- 该属性也按签名方案名、密钥算法、JCA 签名算法和关联曲线过滤签名方案。单独列出的名称同时限制握手签名和证书签名。
+- 该属性也按签名方案名、密钥算法、JCA 签名算法和关联曲线过滤签名方案。
+  `rsa_sha224` 和 `rsa_pkcs1_sha224` 均指方案 0x0301。单独列出的名称同时限制握手签名和证书签名。
   可用 `usage HandshakeSignature` 或 `usage CertificateSignature` 限定签名用途。例如，
   `rsa_pkcs1_sha1 usage HandshakeSignature` 只限制握手签名。只有首个条件能指定签名用途，
   同一个 `usage` 不能混用签名用途和证书路径用途。
 - 握手时，`SSLParameters.setAlgorithmConstraints` 会进一步限制当前连接的协议、套件、命名组和签名方案，
   保留原有配置列表。套件回调接收完整套件名。若要按 `AES` 等分量禁用套件，请使用 `jdk.tls.disabledAlgorithms`。
+  检查 EC 组和签名曲线时，会依次向各提供者查询曲线参数，再调用 `EC` 约束回调。都无法提供参数时传入 `null`。
   提供者检查本地和对端证书，包括会话恢复时可取得的证书。证书公钥按密钥用途扩展检查，
   能取得签发者公钥时还会结合该公钥检查签名。临时 Diffie-Hellman 参数由原生协议栈控制。
   会话报告本地允许的证书签名算法。对端列表取自 ClientHello 或 CertificateRequest，对端未发送时返回空数组。
@@ -669,19 +676,17 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 
 互操作性：
 
-- 测试针对 JDK 自带的提供者（JDK 8、17 和 21 的 SunJSSE）双向运行：使用引擎、套接字和 HTTPS 的 TLS 1.3 和 TLS 1.2，以及 DTLS 1.2。SunJSSE 没有 DTLS 1.3，Java 8 中完全没有 DTLS，因此测试套件仅在两个 openHiTLS 端点之间运行 DTLS 1.3。
-- `HiTlsNssInteropTest` 在回环接口上通过 UDP 针对 NSS 运行 DTLS 1.3 和 DTLS 1.2，两个角色都使用此提供者：x25519、secp256r1 和 secp384r1，任一方向的 HelloRetryRequest，ECDSA 和 RSA 证书，客户端认证，TLS 1.3 的三个密码套件，KeyUpdate，以及丢失数据报的握手。NSS 与 openHiTLS 不共享代码，且支持 DTLS 1.3。该测试不在正常构建中运行：
+- 测试使用引擎、套接字和 HTTPS 验证 TLS 1.3 和 TLS 1.2，SunJSSE 分别充当客户端和服务端。
+  若 SunJSSE 支持 DTLS 1.2，也会验证该版本的双向互通。
+- DTLS 1.3 自动化测试的两端都使用 openHiTLS，未覆盖与其他实现的互通。可单独运行 DTLS 引擎测试。
 
   ```bash
-  mvn test -Dtest=HiTlsNssInteropTest -Dhitls4j.test.nss=true
+  mvn test -Dtest=HiTlsDtlsEngineTest
   ```
 
-  环境变量 `HITLS4J_TEST_NSS=true` 具有相同效果。它需要 `python3`（其他解释器：`-Dhitls4j.test.python=...`）、NSS 库 `libnss3.so`、`libssl3.so` 和
-  `libnspr4.so`，以及 NSS 工具 `certutil` 和 `pk12util`。这些用例是针对
-  NSS 3.98 编写的。
 - 在测试套件之外手动运行：在两个角色中针对 OpenSSL 3.0 运行 DTLS 1.2，也包括丢失数据报的情况；针对 Go 1.24 和 OpenSSL 3.5 使用 X25519MLKEM768 运行 TLS 1.3；针对
   OpenSSL 3.5 使用 SecP256r1MLKEM768、SecP384r1MLKEM1024 和 ffdhe 组运行 TLS 1.3，并使用 ML-DSA
-  证书。NSS 3.98 既没有混合组也没有 ML-DSA，OpenSSL 3.5 没有 DTLS 1.3，因此在 DTLS 1.3 中，混合组和 ML-DSA 仅在 openHiTLS 端点之间进行了测试。
+  证书。DTLS 1.3 的混合组和 ML-DSA 仅在两个 openHiTLS 端点之间测试过。
 - 与其他实现进行 DTLS 1.2 互通时，需要对 openHiTLS（见提交
   0ca993d）在线上发送或遗漏的内容做三处修正。提供者在协议栈之外进行这些修正，且当协议栈自行处理时，每项修正都会让位：
   - 当库使用 DTLCP 构建时，为所有 DTLS 版本设置的 openHiTLS 服务器会在 DTLCP 版本 0x0101 下发送其 HelloVerifyRequest。OpenSSL 会丢弃这样的记录，NSS
@@ -775,19 +780,20 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 默认启用：
 
 - TLS 1.3 和 DTLS 1.3：`TLS_AES_256_GCM_SHA384`、`TLS_AES_128_GCM_SHA256`、`TLS_CHACHA20_POLY1305_SHA256`
-- TLS 1.2 和 DTLS 1.2：`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`、`TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`、`TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`、`TLS_DHE_RSA_WITH_AES_256_GCM_SHA384`、`TLS_DHE_RSA_WITH_AES_128_GCM_SHA256`、`TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
+- TLS 1.2 和 DTLS 1.2：`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`、`TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`、`TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
 
 支持，但需通过 `setEnabledCipherSuites` 启用：
 
 - `TLS_AES_128_CCM_SHA256`
-- `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`、`TLS_ECDHE_ECDSA_WITH_AES_128_CCM`、`TLS_DHE_RSA_WITH_AES_256_CCM`、`TLS_DHE_RSA_WITH_AES_128_CCM`
-- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`、`TLS_DHE_RSA_WITH_AES_256_CBC_SHA256`、`TLS_DHE_RSA_WITH_AES_128_CBC_SHA256`
-- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`、`TLS_DHE_RSA_WITH_AES_256_CBC_SHA`、`TLS_DHE_RSA_WITH_AES_128_CBC_SHA`
-- `TLS_RSA_WITH_AES_256_GCM_SHA384`、`TLS_RSA_WITH_AES_128_GCM_SHA256`、`TLS_RSA_WITH_AES_256_CCM`、`TLS_RSA_WITH_AES_128_CCM`、`TLS_RSA_WITH_AES_256_CBC_SHA256`、`TLS_RSA_WITH_AES_128_CBC_SHA256`、`TLS_RSA_WITH_AES_256_CBC_SHA`、`TLS_RSA_WITH_AES_128_CBC_SHA`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`、`TLS_ECDHE_ECDSA_WITH_AES_128_CCM`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`
 
-运行中 JDK 的 `jdk.tls.disabledAlgorithms` 会从上表移除禁用的套件。JDK 11、17、21 的近期更新（11.0.33、17.0.21、
-21.0.13 及之后）在该属性中带有 `TLS_RSA_*`，因此上面的 `TLS_RSA_WITH_*` 套件在这些 JDK 上
-不可用。显式设置支持列表之外的任一套件会抛出 `IllegalArgumentException`，原启用列表保持不变。
+根据 [RFC 10015 第 3、4 节](https://www.rfc-editor.org/rfc/rfc10015.html#section-3)，
+TLS 和 DTLS 1.2 不提供或选择 `TLS_DHE_*` 和 `TLS_RSA_WITH_*`。这不影响 `TLS_ECDHE_RSA_*`。
+JDK 的 `jdk.tls.disabledAlgorithms` 可进一步禁用套件。`setEnabledCipherSuites` 和 `setSSLParameters`
+接受并保留已知的禁用套件名。握手时会排除禁用套件，若无可用套件则抛出 `SSLHandshakeException`。
+未知名称或列表中的 `null` 元素会触发 `IllegalArgumentException`，原配置保持不变。
 
 ## 许可证
 

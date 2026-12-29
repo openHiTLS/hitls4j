@@ -15,14 +15,6 @@
 
 package org.openhitls.crypto.jsse;
 
-import static org.junit.Assert.assertArrayEquals;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
-import static org.junit.Assume.assumeTrue;
-
 import java.security.Security;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,6 +27,13 @@ import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.openhitls.crypto.BaseTest;
@@ -180,6 +179,75 @@ public class HiTlsNamedGroupsTest extends BaseTest {
     }
 
     // ---- defaults ----------------------------------------------------------------------------
+
+    @Test
+    public void groupLimitsApplyToClientHellosAndServerChoices() throws Exception {
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse("EC keySize < 384, DH keySize < 3072, XDH"));
+            for (String protocol : VERSIONS_13) {
+                assumeSupported("secp384r1", protocol);
+                assumeSupported("ffdhe3072", protocol);
+                boolean dtls = datagram(protocol);
+                String family = dtls ? "DTLS" : "TLS";
+                SSLContext client = TestPki.hitlsContext(family, null,
+                    TestPki.trustManagers(TestPki.intermediate(TestPki.RSA).certificate));
+                SSLContext server = context("HITLS4J", dtls, TestPki.RSA);
+                String configured = "x25519,secp256r1,secp384r1,ffdhe2048,ffdhe3072";
+                EnginePair pair = new EnginePair(engine(client, true, dtls, ""),
+                    engine(server, false, dtls, configured), dtls);
+                pair.client.setEnabledProtocols(new String[] {protocol});
+                String[] groups = PlatformApi.getNamedGroups(pair.server.getSSLParameters());
+                if (groups != null) {
+                    assertArrayEquals(new String[] {"secp384r1", "ffdhe3072"}, groups);
+                }
+                HelloTrace trace = run(protocol, pair, protocol);
+                HelloTrace.Hello hello = trace.clientHellos.get(0);
+                for (String name : new String[] {"x25519", X25519_MLKEM768, "secp256r1", "curveSM2", "ffdhe2048"}) {
+                    assertFalse(hello.toString(), hello.supportedGroups.contains(name));
+                }
+                assertTrue(hello.toString(), hello.supportedGroups.contains("ffdhe3072"));
+                assertEquals(Collections.singletonList("secp384r1"), hello.keyShares);
+                assertEquals("secp384r1", trace.group());
+            }
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void explicitGroupsCheckFamiliesAliasesAndHybridComponents() {
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            checkGroups("EC, DiffieHellman", X25519_MLKEM768, "x25519");
+            checkGroups("XDH, DH, EC keySize < 384", "secp384r1", "SecP384r1MLKEM1024");
+            checkGroups("XDH keySize < 256, ML-KEM, EC keySize < 384, DH", "secp384r1");
+            checkGroups("x25519, secp256r1, sm2p256v1, DiffieHellman keySize < 3072",
+                "secp384r1", "SecP384r1MLKEM1024", "brainpoolP256r1", "ffdhe3072");
+            checkGroups("EC keySize < 384 & denyAfter 2000-01-01, XDH, DH keySize >= 3072",
+                "secp384r1", "SecP384r1MLKEM1024", "ffdhe2048");
+            checkGroups("EC keySize < 384 & denyAfter 2099-01-01, XDH, DH, ML-KEM-768",
+                "secp256r1", "secp384r1", "SecP384r1MLKEM1024", "brainpoolP256r1", "curveSM2");
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void applicationConstraintsCanRejectTheKemFamily() {
+        String[] groups = {"x25519", X25519_MLKEM768, "SecP256r1MLKEM768", "SecP384r1MLKEM1024"};
+        assertArrayEquals(new String[] {"x25519"},
+            HiTlsNamedGroup.permitted(groups, false, new HiTlsEngineTest.RejectAlgorithms("ML-KEM")));
+    }
+
+    private static void checkGroups(String rules, String... expected) {
+        DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(rules));
+        SSLParametersImpl params = new SSLParametersImpl(false, new String[0], new String[0]);
+        params.setNamedGroups(new String[] {X25519_MLKEM768, "x25519", " secp256r1 ", "secp384r1", "SecP256r1MLKEM768",
+            "SecP384r1MLKEM1024", "brainpoolP256r1", "curveSM2", "ffdhe2048", "ffdhe3072"});
+        List<String> supported = Arrays.asList(HiTlsNamedGroup.supportedNames(false));
+        assertArrayEquals(rules, Arrays.stream(expected).filter(supported::contains).toArray(), params.namedGroups);
+    }
 
     @Test
     public void defaultGroupsStartWithTheHybridGroup() throws Exception {
@@ -364,13 +432,9 @@ public class HiTlsNamedGroupsTest extends BaseTest {
         }
     }
 
-    /**
-     * The ECDHE cipher suites of version 1.2 are left out when no curve is enabled. The other
-     * suites of that version need no group, so a list of groups does not keep a peer from
-     * agreeing on (D)TLS 1.2.
-     */
+    /** Without a curve for version 1.2 the client cannot fall back to that version. */
     @Test
-    public void groupsWithoutCurveLeaveEcdheOut() throws Exception {
+    public void groupsWithoutCurveLeaveVersion12Out() throws Exception {
         for (String protocol : VERSIONS_12) {
             for (String groups : new String[] {"ffdhe2048", X25519_MLKEM768}) {
                 if (!supported(groups, datagram(protocol))) {
@@ -380,10 +444,11 @@ public class HiTlsNamedGroupsTest extends BaseTest {
                 // The client enables both versions and the server only the older one.
                 EnginePair pair = openPair(protocol, "HITLS4J", groups, "HITLS4J", null);
                 pair.server.setEnabledProtocols(new String[] {protocol});
-                HelloTrace trace = run(label, pair, protocol);
-                String suite = pair.client.getSession().getCipherSuite();
-                assertTrue(label + ": " + suite, suite.startsWith("TLS_DHE_RSA_"));
-                assertEquals(label, Collections.singletonList(groups), lastClientHello(trace).supportedGroups);
+                HelloTrace trace = HelloTrace.attach(pair);
+                pair.handshakeExpectingFailure();
+                HelloTrace.Hello hello = lastClientHello(trace.read());
+                assertTrue(label, hello.version13);
+                assertEquals(label, Collections.singletonList(groups), hello.supportedGroups);
             }
         }
     }
@@ -413,9 +478,8 @@ public class HiTlsNamedGroupsTest extends BaseTest {
         EnginePair second = new EnginePair(engine(client, true, false, "ffdhe2048"),
             engine(server, false, false, null), false);
         second.client.setEnabledProtocols(new String[] {TLS12});
-        run("groups without a curve", second, TLS12);
-        assertTrue(second.client.getSession().getCipherSuite(),
-            second.client.getSession().getCipherSuite().startsWith("TLS_DHE_RSA_"));
+        SSLException failure = second.handshakeExpectingFailure();
+        assertTrue(failure.getMessage(), failure.getMessage().contains("No appropriate protocol"));
     }
 
     // ---- SSLParameters -----------------------------------------------------------------------

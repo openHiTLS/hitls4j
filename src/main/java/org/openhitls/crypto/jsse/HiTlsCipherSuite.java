@@ -18,14 +18,15 @@ package org.openhitls.crypto.jsse;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.openhitls.crypto.core.TlsNative;
 
 /**
- * The cipher suites exposed through JSSE. The table lists certificate based suites only;
- * a suite is offered if the loaded openHiTLS build provides it.
+ * Certificate-based cipher suites known to JSSE and provided by the loaded openHiTLS build.
  */
 final class HiTlsCipherSuite {
     /** Name reported by a session before a cipher suite has been negotiated. */
@@ -42,6 +43,7 @@ final class HiTlsCipherSuite {
     private static final int MAX_CBC_PADDING = 16;
 
     private static final List<HiTlsCipherSuite> SUPPORTED;
+    private static final Set<String> KNOWN_NAMES;
     private static final Map<String, HiTlsCipherSuite> BY_NAME;
     private static final Map<Integer, HiTlsCipherSuite> BY_ID;
     private static final String[] SUPPORTED_NAMES;
@@ -54,8 +56,6 @@ final class HiTlsCipherSuite {
     final boolean enabledByDefault;
     /** Key exchange name handed to {@code X509TrustManager.checkServerTrusted} as authType. */
     final String authType;
-    /** Whether this is a (D)TLS 1.2 suite whose key exchange needs an elliptic curve. */
-    final boolean ecdhe;
     /** Smallest number of bytes a record adds to its plaintext, not counting the record header. */
     final int minOverhead;
     /** Largest number of bytes a record adds to its plaintext, not counting the record header. */
@@ -77,9 +77,9 @@ final class HiTlsCipherSuite {
             {0xC030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", true},
             {0xC02F, "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", true},
             {0xCCA8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", true},
-            {0x009F, "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384", true},
-            {0x009E, "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256", true},
-            {0xCCAA, "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256", true},
+            {0x009F, "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384", false},
+            {0x009E, "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256", false},
+            {0xCCAA, "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256", false},
             {0xC0AD, "TLS_ECDHE_ECDSA_WITH_AES_256_CCM", false},
             {0xC0AC, "TLS_ECDHE_ECDSA_WITH_AES_128_CCM", false},
             {0xC09F, "TLS_DHE_RSA_WITH_AES_256_CCM", false},
@@ -108,6 +108,7 @@ final class HiTlsCipherSuite {
             {0x002F, "TLS_RSA_WITH_AES_128_CBC_SHA", false},
         };
         List<HiTlsCipherSuite> supported = new ArrayList<>();
+        Set<String> known = new HashSet<>();
         Map<String, HiTlsCipherSuite> byName = new HashMap<>();
         Map<Integer, HiTlsCipherSuite> byId = new HashMap<>();
         List<String> names = new ArrayList<>();
@@ -117,7 +118,13 @@ final class HiTlsCipherSuite {
             if (TlsNative.cipherSuiteName(id) == null) {
                 continue;
             }
-            HiTlsCipherSuite suite = new HiTlsCipherSuite(id, (String) row[1], (Boolean) row[2]);
+            String name = (String) row[1];
+            known.add(name);
+            // Accept legacy names in fixed lists, but never offer or select them (RFC 10015 §§3-4).
+            if (name.startsWith("TLS_DHE_") || name.startsWith("TLS_RSA_WITH_")) {
+                continue;
+            }
+            HiTlsCipherSuite suite = new HiTlsCipherSuite(id, name, (Boolean) row[2]);
             supported.add(suite);
             byName.put(suite.name, suite);
             byId.put(suite.id, suite);
@@ -127,6 +134,7 @@ final class HiTlsCipherSuite {
             }
         }
         SUPPORTED = Collections.unmodifiableList(supported);
+        KNOWN_NAMES = Collections.unmodifiableSet(known);
         BY_NAME = Collections.unmodifiableMap(byName);
         BY_ID = Collections.unmodifiableMap(byId);
         SUPPORTED_NAMES = names.toArray(new String[0]);
@@ -140,7 +148,6 @@ final class HiTlsCipherSuite {
         int with = name.indexOf("_WITH_");
         this.tls13 = with < 0;
         this.authType = tls13 ? "UNKNOWN" : name.substring("TLS_".length(), with);
-        this.ecdhe = authType.startsWith("ECDHE_");
 
         int tag = 16;
         if (tls13) {
@@ -187,20 +194,16 @@ final class HiTlsCipherSuite {
     /**
      * Checks a list handed to {@code setEnabledCipherSuites} and returns a private copy.
      *
-     * @throws IllegalArgumentException if the list or an entry is null or names an unsupported suite
+     * @throws IllegalArgumentException if the list or an entry is null or names an unknown suite
      */
     static String[] validate(String[] names) {
         if (names == null) {
             throw new IllegalArgumentException("Cipher suites must not be null");
         }
-        DisabledAlgorithms.Parsed policy = DisabledAlgorithms.currentParsed();
         String[] copy = names.clone();
         for (String name : copy) {
-            if (name == null || !BY_NAME.containsKey(name)) {
+            if (name == null || !KNOWN_NAMES.contains(name)) {
                 throw new IllegalArgumentException("Unsupported cipher suite: " + name);
-            }
-            if (policy.disablesSuite(name)) {
-                throw new IllegalArgumentException("Cipher suite disabled by jdk.tls.disabledAlgorithms: " + name);
             }
         }
         return copy;

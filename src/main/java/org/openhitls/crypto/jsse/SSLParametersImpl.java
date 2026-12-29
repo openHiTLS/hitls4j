@@ -62,7 +62,7 @@ final class SSLParametersImpl implements Cloneable {
         this.enabledProtocols = DisabledAlgorithms.withoutDisabled(enabledProtocols);
         this.enabledCipherSuites = DisabledAlgorithms.withoutDisabledSuites(enabledCipherSuites);
         this.maximumPacketSize = defaultPacketSize();
-        this.namedGroups = DisabledAlgorithms.withoutDisabled(HiTlsNamedGroup.defaultNames(dtls));
+        this.namedGroups = HiTlsNamedGroup.defaultNames(dtls);
     }
 
     private int defaultPacketSize() {
@@ -84,10 +84,14 @@ final class SSLParametersImpl implements Cloneable {
     }
 
     void setEnabledProtocols(String[] protocols) {
+        enabledProtocols = validateProtocols(protocols);
+    }
+
+    private String[] validateProtocols(String[] protocols) {
         // What is checked first is the stack's own list, so an unknown name is reported; a name
         // the security property rules out is then dropped, as one the stack does not support
         // would be.
-        enabledProtocols = DisabledAlgorithms.withoutDisabled(HiTlsProtocol.validate(protocols, dtls));
+        return DisabledAlgorithms.withoutDisabled(HiTlsProtocol.validate(protocols, dtls));
     }
 
     void setEnabledCipherSuites(String[] suites) {
@@ -142,58 +146,72 @@ final class SSLParametersImpl implements Cloneable {
     void apply(SSLParameters params) {
         String[] suites = params.getCipherSuites();
         if (suites != null) {
-            setEnabledCipherSuites(suites);
+            suites = HiTlsCipherSuite.validate(suites);
         }
         String[] protocols = params.getProtocols();
         if (protocols != null) {
-            setEnabledProtocols(protocols);
+            protocols = validateProtocols(protocols);
         }
-        if (params.getNeedClientAuth()) {
-            setNeedClientAuth(true);
-        } else if (params.getWantClientAuth()) {
-            setWantClientAuth(true);
-        } else {
-            needClientAuth = false;
-            wantClientAuth = false;
-        }
-        endpointIdentificationAlgorithm = params.getEndpointIdentificationAlgorithm();
-        algorithmConstraints = params.getAlgorithmConstraints();
+        boolean need = params.getNeedClientAuth();
+        boolean want = !need && params.getWantClientAuth();
+        String identification = params.getEndpointIdentificationAlgorithm();
+        AlgorithmConstraints constraints = params.getAlgorithmConstraints();
         List<SNIServerName> names = params.getServerNames();
         if (names != null) {
-            serverNames = Collections.unmodifiableList(new ArrayList<>(names));
+            names = Collections.unmodifiableList(new ArrayList<>(names));
         }
         Collection<SNIMatcher> matchers = params.getSNIMatchers();
         if (matchers != null) {
-            sniMatchers = Collections.unmodifiableList(new ArrayList<>(matchers));
+            matchers = Collections.unmodifiableList(new ArrayList<>(matchers));
         }
-        useCipherSuitesOrder = params.getUseCipherSuitesOrder();
+        boolean order = params.getUseCipherSuitesOrder();
         String[] alpn = PlatformApi.getApplicationProtocols(params);
         if (alpn != null) {
-            setApplicationProtocols(alpn);
+            alpn = validateApplicationProtocols(alpn);
         }
         int packetSize = PlatformApi.getMaximumPacketSize(params);
-        maximumPacketSize = packetSize == 0 ? defaultPacketSize() : packetSize;
+        packetSize = packetSize == 0 ? defaultPacketSize() : packetSize;
+        boolean retransmissions = enableRetransmissions;
         if (dtls) {
-            enableRetransmissions = PlatformApi.getEnableRetransmissions(params);
-            maximumPacketSize = Math.max(maximumPacketSize, MINIMUM_PACKET_SIZE);
+            retransmissions = PlatformApi.getEnableRetransmissions(params);
+            packetSize = Math.max(packetSize, MINIMUM_PACKET_SIZE);
         }
         String[] groups = PlatformApi.getNamedGroups(params);
+
+        // Group selection is the last operation that can fail. Only then commit the other settings.
         if (groups != null) {
             setNamedGroups(groups);
         }
+        if (suites != null) {
+            enabledCipherSuites = suites;
+        }
+        if (protocols != null) {
+            enabledProtocols = protocols;
+        }
+        needClientAuth = need;
+        wantClientAuth = want;
+        endpointIdentificationAlgorithm = identification;
+        algorithmConstraints = constraints;
+        if (names != null) {
+            serverNames = names;
+        }
+        if (matchers != null) {
+            sniMatchers = matchers;
+        }
+        useCipherSuitesOrder = order;
+        if (alpn != null) {
+            applicationProtocols = alpn;
+        }
+        maximumPacketSize = packetSize;
+        enableRetransmissions = retransmissions;
     }
 
     /** Enables the groups of {@code groups} that are supported, in the given order. */
     void setNamedGroups(String[] groups) {
-        // Normalized first: the names are compared with the security property in their
-        // standard spelling, so a name cannot slip past it behind whitespace (S-6).
-        namedGroups = DisabledAlgorithms.withoutDisabled(HiTlsNamedGroup.select(groups, dtls));
+        namedGroups = HiTlsNamedGroup.select(groups, dtls);
     }
 
-    void setApplicationProtocols(String[] protocols) {
-        if (protocols == null) {
-            throw new IllegalArgumentException("Application protocols must not be null");
-        }
+    private static String[] validateApplicationProtocols(String[] protocols) {
         String[] copy = protocols.clone();
         for (String protocol : copy) {
             if (protocol == null || protocol.isEmpty()) {
@@ -203,7 +221,7 @@ final class SSLParametersImpl implements Cloneable {
                 throw new IllegalArgumentException("Application protocol name is too long: " + protocol);
             }
         }
-        applicationProtocols = copy;
+        return copy;
     }
 
     /** Encodes the ALPN protocols as a ProtocolNameList body, or returns null if there are none. */

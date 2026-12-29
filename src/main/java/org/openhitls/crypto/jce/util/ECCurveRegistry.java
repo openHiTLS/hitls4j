@@ -15,6 +15,7 @@
 
 package org.openhitls.crypto.jce.util;
 
+import java.math.BigInteger;
 import java.security.spec.ECParameterSpec;
 import java.util.Collection;
 import java.util.Collections;
@@ -65,10 +66,16 @@ public final class ECCurveRegistry {
 
     public static ECNamedCurveSpec getNamedCurve(String curveName) {
         ECNamedCurveSpec spec = NAMED_CURVES.get(normalize(curveName));
+        if (spec != null) {
+            return spec;
+        }
+        spec = CANONICAL_CURVES.get(OID_TO_NAME.get(curveName));
         if (spec == null) {
             throw new IllegalArgumentException("Unsupported curve: " + curveName);
         }
-        return spec;
+        // JDK 8 SunJSSE needs the requested OID back from the generated key's parameters.
+        return new ECNamedCurveSpec(curveName, spec.getCurve(), spec.getGenerator(),
+                spec.getOrder(), BigInteger.valueOf(spec.getCofactor()));
     }
 
     public static Map<String, ECParameterSpec> getNamedCurves() {
@@ -102,6 +109,7 @@ public final class ECCurveRegistry {
         CANONICAL_CURVES.put(curveName, spec);
         NAMED_CURVES.put(curveName, spec);
         NAME_TO_OID.put(curveName, oid);
+        NAME_TO_OID.put(oid, oid);
         OID_TO_NAME.put(oid, curveName);
     }
 

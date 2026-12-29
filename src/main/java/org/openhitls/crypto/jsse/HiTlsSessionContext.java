@@ -104,6 +104,8 @@ final class HiTlsSessionContext implements SSLSessionContext {
     }
 
     long nativeConfig() throws SSLException {
+        // Thread construction can call application code that uses this same context.
+        NativeCleanup.prepareWorker();
         synchronized (lock) {
             if (config == 0) {
                 long created = TlsNative.configNew(dtls, server);
@@ -111,12 +113,12 @@ final class HiTlsSessionContext implements SSLSessionContext {
                     if (server) {
                         applyTimeout(created, timeoutSeconds);
                     }
-                } catch (SSLException | RuntimeException e) {
+                    configRef = NativeCleanup.register(this, created, TlsNative::configFree, lock);
+                } catch (SSLException | RuntimeException | Error e) {
                     TlsNative.configFree(created);
                     throw e;
                 }
                 config = created;
-                configRef = NativeCleanup.register(this, config, TlsNative::configFree, lock);
             }
             return config;
         }
@@ -246,10 +248,12 @@ final class HiTlsSessionContext implements SSLSessionContext {
         }
     }
 
-    long findSession(byte[] id, HiTlsSession pending) {
+    long findSession(byte[] id, int[] activeSuites, HiTlsSession pending) {
         synchronized (lock) {
             HiTlsSession cached = sessionsById.get(ByteBuffer.wrap(id));
-            if (cached == null || cached.resumable == null || !cached.isValid()) {
+            // Resuming a (D)TLS 1.2 session ID reuses its original cipher suite.
+            if (cached == null || cached.resumable == null || !cached.isValid()
+                    || !contains(activeSuites, HiTlsCipherSuite.forName(cached.getCipherSuite()))) {
                 return 0;
             }
             pending.setLocalCertificates(cached.localChain());
@@ -288,6 +292,7 @@ final class HiTlsSessionContext implements SSLSessionContext {
      * no endpoint identification or for the one the session went through, and it names the same
      * server.</p>
      *
+     * @param activeSuites the suite IDs permitted for this connection
      * @param serverName the host name the connection is going to send as server_name, or null
      * @param namedBySession whether the stack takes the server_name of the ClientHello from the
      *                       offered session instead of the connection, which it does if the highest
@@ -295,7 +300,7 @@ final class HiTlsSessionContext implements SSLSessionContext {
      * @param pending the session being negotiated
      * @return the session the offer stems from, or null if nothing was offered
      */
-    HiTlsSession offerResumable(long conn, String peerKey, SSLParametersImpl params,
+    HiTlsSession offerResumable(long conn, String peerKey, SSLParametersImpl params, int[] activeSuites,
             String serverName, boolean namedBySession, HiTlsSession pending) throws SSLException {
         synchronized (lock) {
             HiTlsSession session = sessionsByPeer.get(peerKey);
@@ -307,7 +312,7 @@ final class HiTlsSessionContext implements SSLSessionContext {
                 return null;
             }
             if (!HiTlsProtocol.contains(params.enabledProtocols, session.getProtocol())
-                    || !contains(params.enabledCipherSuites, session.getCipherSuite())) {
+                    || !contains(activeSuites, HiTlsCipherSuite.forName(session.getCipherSuite()))) {
                 return null;
             }
             String identification = params.endpointIdentificationAlgorithm;
@@ -341,9 +346,9 @@ final class HiTlsSessionContext implements SSLSessionContext {
         return expected.equalsIgnoreCase(new String(actual, StandardCharsets.US_ASCII));
     }
 
-    private static boolean contains(String[] values, String value) {
-        for (String candidate : values) {
-            if (candidate.equals(value)) {
+    private static boolean contains(int[] ids, HiTlsCipherSuite suite) {
+        for (int id : ids) {
+            if (suite != null && id == suite.id) {
                 return true;
             }
         }

@@ -15,21 +15,24 @@
 
 package org.openhitls.crypto.jce.param;
 
-import static org.junit.Assert.assertArrayEquals;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertSame;
-import static org.junit.Assert.fail;
-
 import java.io.IOException;
 import java.math.BigInteger;
 import java.security.AlgorithmParameters;
+import java.security.InvalidAlgorithmParameterException;
+import java.security.KeyPairGenerator;
 import java.security.Provider;
 import java.security.Security;
+import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.InvalidParameterSpecException;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.fail;
 import org.junit.Test;
 import org.openhitls.crypto.BaseTest;
 import org.openhitls.crypto.jce.provider.HiTls4jProvider;
@@ -37,11 +40,48 @@ import org.openhitls.crypto.jce.spec.ECNamedCurveSpec;
 
 public class ECParametersTest extends BaseTest {
     private static final String[][] CURVE_ENCODINGS = {
-            {"secp256r1", "06082A8648CE3D030107"},
-            {"secp384r1", "06052B81040022"},
-            {"secp521r1", "06052B81040023"},
-            {"sm2p256v1", "06082A811CCF5501822D"}
+            {"secp256r1", "06082A8648CE3D030107", "1.2.840.10045.3.1.7"},
+            {"secp384r1", "06052B81040022", "1.3.132.0.34"},
+            {"secp521r1", "06052B81040023", "1.3.132.0.35"},
+            {"sm2p256v1", "06082A811CCF5501822D", "1.2.156.10197.1.301"}
     };
+
+    @Test
+    public void testCurveIdentifiersSurviveParameterRoundTrip() throws Exception {
+        for (String[] curve : CURVE_ENCODINGS) {
+            for (String id : new String[] {curve[0], curve[2]}) {
+                AlgorithmParameters params = AlgorithmParameters.getInstance("EC", HiTls4jProvider.PROVIDER_NAME);
+                params.init(new ECGenParameterSpec(id));
+                assertEquals(id, params.getParameterSpec(ECGenParameterSpec.class).getName());
+                AlgorithmParameters copy = AlgorithmParameters.getInstance("EC", HiTls4jProvider.PROVIDER_NAME);
+                copy.init(params.getParameterSpec(ECParameterSpec.class));
+                assertEquals(id, copy.getParameterSpec(ECGenParameterSpec.class).getName());
+                assertArrayEquals(hex(curve[1]), copy.getEncoded());
+            }
+        }
+    }
+
+    @Test
+    public void testCurveOidSurvivesKeyGeneration() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC", HiTls4jProvider.PROVIDER_NAME);
+        for (String[] curve : CURVE_ENCODINGS) {
+            generator.initialize(new ECGenParameterSpec(curve[2]));
+            ECPublicKey key = (ECPublicKey) generator.generateKeyPair().getPublic();
+            AlgorithmParameters params = AlgorithmParameters.getInstance("EC", HiTls4jProvider.PROVIDER_NAME);
+            params.init(key.getParams());
+            assertEquals(curve[2], params.getParameterSpec(ECGenParameterSpec.class).getName());
+            assertArrayEquals(hex(curve[1]), params.getEncoded());
+        }
+    }
+
+    @Test
+    public void testUnknownCurveOidIsRejected() throws Exception {
+        ECGenParameterSpec unknown = new ECGenParameterSpec("1.2.3.4");
+        AlgorithmParameters params = AlgorithmParameters.getInstance("EC", HiTls4jProvider.PROVIDER_NAME);
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC", HiTls4jProvider.PROVIDER_NAME);
+        assertThrows(InvalidParameterSpecException.class, () -> params.init(unknown));
+        assertThrows(InvalidAlgorithmParameterException.class, () -> generator.initialize(unknown));
+    }
 
     @Test
     public void testNamedCurvesEncodeToDerObjectIdentifiers() throws Exception {

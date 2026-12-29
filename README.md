@@ -645,6 +645,9 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   build supports for this protocol family. Groups disabled by `jdk.tls.disabledAlgorithms`
   stay on that list and are removed from the enabled list returned by
   `getSSLParameters().getNamedGroups()`.
+- Group rules cover names, key families (`EC`, `XDH`, `DH` or `DiffieHellman`) and key sizes.
+  For example, `DH keySize < 3072` excludes `ffdhe2048`. A hybrid group must also pass the
+  checks for its classical component, `ML-KEM` and its parameter set (such as `ML-KEM-768`).
 - Names are matched without regard to case. Unknown names, names of the other protocol family and
   repetitions are ignored. A list that leaves no group makes the handshake fail before it starts.
 - The system property is read when an engine, socket or server socket is created, so it can be
@@ -657,11 +660,9 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   hybrid group ahead of the classic ones is therefore chosen whenever the client supports it.
   Among the groups left, the order of the server decides, or the order of the client if
   `SSLParameters.setUseCipherSuitesOrder(false)` is set.
-- In (D)TLS 1.2 the groups are the curves of the ECDHE cipher suites, and the list of a client
-  also limits the curve of an ECDSA certificate the server may present. The DHE and RSA cipher
-  suites need no group. A list without a curve for (D)TLS 1.2 leaves the ECDHE suites out, and a
-  list without a group for (D)TLS 1.3 leaves that version out; the other version stays usable.
-  Enable (D)TLS 1.3 alone to insist on a group of the list.
+- (D)TLS 1.2 uses only ECDHE suites and requires a usable curve. The client's list also
+  limits the curve of the server's ECDSA certificate. (D)TLS 1.3 can also use finite-field
+  or hybrid groups. A version with no usable group is excluded from negotiation.
 
 ### JSSE Notes and Limitations
 
@@ -682,8 +683,8 @@ General:
   `SSLProtocolException` instead. The property is read once, when the class is loaded, and
   affects only `SSLSocket`; an `SSLEngine` user decides for itself through `closeInbound()`.
 - The security property `jdk.tls.disabledAlgorithms` filters enabled protocols, named groups and
-  cipher suites. Only disabled suites also leave the supported list. Use a security property,
-  since a `-D` system property of the same name has no effect.
+  negotiable cipher suites. Disabled suites also leave the default and supported lists.
+  A `-D` system property of the same name has no effect.
   Rules can name a suite component such as `DHE`, `AES_128_CBC` or `SHA1`, or match a suite
   with a pattern such as `TLS_RSA_*` or `TLS_*_CBC_*`. A wildcard outside a pattern starting
   with `TLS_` causes an `ExceptionInInitializerError` on first use. For TLS 1.2 `CBC_SHA`
@@ -694,12 +695,15 @@ General:
   `keySize` supports `<`, `<=`, `>`, `>=`, `==` and `!=`. `denyAfter YYYY-MM-DD`
   takes effect at midnight UTC on that date. Key size and date conditions joined by `&` must
   all hold. Comma-separated rules apply independently. The provider expands
-  `include jdk.disabled.namedCurves` once. Unknown condition keywords fail initialization.
+  `include jdk.disabled.namedCurves` once. Both properties accept double quotes around the
+  entire list. The names `curveSM2` and `sm2p256v1` refer to the same curve in these rules.
+  Unknown condition keywords fail initialization.
   Certificate path conditions such as `jdkCA`, `usage TLSServer` and `usage TLSClient` do not
   restrict certificate keys in this property. Use `jdk.certpath.disabledAlgorithms` for
   certificate restrictions specific to clients or servers.
 - The property also filters signature schemes by name, key algorithm, JCA signature algorithm
-  and associated curve. Plain names apply to handshake and certificate signatures. Use
+  and associated curve. It accepts both `rsa_sha224` and `rsa_pkcs1_sha224` for scheme 0x0301.
+  Plain names apply to handshake and certificate signatures. Use
   `usage HandshakeSignature` or `usage CertificateSignature` to restrict the scope. For example,
   `rsa_pkcs1_sha1 usage HandshakeSignature` applies only to handshake signatures. Only the first
   condition can set a signature scope. A single `usage` cannot mix signature and certificate path usages.
@@ -707,6 +711,8 @@ General:
   suites, named groups and signature schemes for that connection. The configured lists stay
   unchanged. The cipher suite callback receives the full suite name. To disable suites by
   component such as `AES`, use `jdk.tls.disabledAlgorithms`.
+  For EC groups and signing curves, the provider looks up the curve parameters across providers
+  before calling the constraint with `EC`. The parameters are null if no provider can supply them.
   The provider checks local and peer certificates, including those available on
   resumption. It uses the key usage extension for certificate keys and checks the signature
   with the issuer key when available. The native stack controls ephemeral Diffie-Hellman
@@ -781,28 +787,19 @@ Server side:
 
 Interoperability:
 
-- The tests run both directions against the JDK's own provider (SunJSSE of JDK 8, 17 and 21):
-  TLS 1.3 and TLS 1.2 with engines, sockets and HTTPS, and DTLS 1.2. SunJSSE has no DTLS 1.3, and
-  no DTLS at all in Java 8, so the test suite runs DTLS 1.3 between two openHiTLS endpoints only.
-- `HiTlsNssInteropTest` runs DTLS 1.3 and DTLS 1.2 against NSS over UDP on the loopback
-  interface, with this provider in both roles: x25519, secp256r1 and secp384r1, a
-  HelloRetryRequest from either side, ECDSA and RSA certificates, client authentication, the three
-  cipher suites of TLS 1.3, KeyUpdate, and handshakes in which a datagram is lost. NSS shares no
-  code with openHiTLS and has DTLS 1.3. The test is left out of a normal build:
+- The tests use SunJSSE in both roles for TLS 1.3 and TLS 1.2 with engines, sockets and HTTPS.
+  They also cover DTLS 1.2 where SunJSSE supports it.
+- DTLS 1.3 tests use openHiTLS at both endpoints. The suite has no automated DTLS 1.3
+  interoperability test with an independent implementation. The DTLS engine tests can run separately.
 
   ```bash
-  mvn test -Dtest=HiTlsNssInteropTest -Dhitls4j.test.nss=true
+  mvn test -Dtest=HiTlsDtlsEngineTest
   ```
 
-  The environment variable `HITLS4J_TEST_NSS=true` does the same. It needs `python3` (another
-  interpreter: `-Dhitls4j.test.python=...`), the NSS libraries `libnss3.so`, `libssl3.so` and
-  `libnspr4.so`, and the NSS tools `certutil` and `pk12util`. The cases were written against
-  NSS 3.98.
 - Run by hand, outside the test suite: DTLS 1.2 against OpenSSL 3.0 in both roles, also with lost
   datagrams; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768; TLS 1.3 against
   OpenSSL 3.5 with SecP256r1MLKEM768, SecP384r1MLKEM1024 and the ffdhe groups, and with ML-DSA
-  certificates. NSS 3.98 has neither a hybrid group nor ML-DSA, and OpenSSL 3.5 has no DTLS 1.3, so
-  in DTLS 1.3 the hybrid groups and ML-DSA were exercised between openHiTLS endpoints only.
+  certificates. DTLS 1.3 with hybrid groups and ML-DSA was tested only between openHiTLS endpoints.
 - DTLS 1.2 with other implementations needs three corrections to what openHiTLS (seen at commit
   0ca993d) puts on the wire or leaves out. The provider makes them outside the stack, and each of
   them steps aside once the stack does it by itself:
@@ -896,19 +893,21 @@ The names are the standard JSSE names. A suite is listed as supported only if th
 
 Enabled by default:
 - TLS 1.3 and DTLS 1.3: `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256`
-- TLS 1.2 and DTLS 1.2: `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_DHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_DHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
+- TLS 1.2 and DTLS 1.2: `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
 
 Supported, to be enabled with `setEnabledCipherSuites`:
 - `TLS_AES_128_CCM_SHA256`
-- `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`, `TLS_ECDHE_ECDSA_WITH_AES_128_CCM`, `TLS_DHE_RSA_WITH_AES_256_CCM`, `TLS_DHE_RSA_WITH_AES_128_CCM`
-- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`, `TLS_DHE_RSA_WITH_AES_256_CBC_SHA256`, `TLS_DHE_RSA_WITH_AES_128_CBC_SHA256`
-- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`, `TLS_DHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_DHE_RSA_WITH_AES_128_CBC_SHA`
-- `TLS_RSA_WITH_AES_256_GCM_SHA384`, `TLS_RSA_WITH_AES_128_GCM_SHA256`, `TLS_RSA_WITH_AES_256_CCM`, `TLS_RSA_WITH_AES_128_CCM`, `TLS_RSA_WITH_AES_256_CBC_SHA256`, `TLS_RSA_WITH_AES_128_CBC_SHA256`, `TLS_RSA_WITH_AES_256_CBC_SHA`, `TLS_RSA_WITH_AES_128_CBC_SHA`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`, `TLS_ECDHE_ECDSA_WITH_AES_128_CCM`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`
+- `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`
 
-The running JDK's `jdk.tls.disabledAlgorithms` can remove suites from these lists. Recent updates of JDK 11,
-17 and 21 (11.0.33, 17.0.21, 21.0.13 and later) carry `TLS_RSA_*` in that property, so the
-`TLS_RSA_WITH_*` suites above are unavailable. Explicitly setting any suite outside the supported
-list throws `IllegalArgumentException` and leaves the enabled suites unchanged.
+Under [RFC 10015 sections 3 and 4](https://www.rfc-editor.org/rfc/rfc10015.html#section-3),
+TLS and DTLS 1.2 never offer or select `TLS_DHE_*` or `TLS_RSA_WITH_*`. This leaves `TLS_ECDHE_RSA_*`
+available. The JDK's `jdk.tls.disabledAlgorithms` can disable additional suites.
+`setEnabledCipherSuites` and `setSSLParameters` accept and retain known disabled suite names.
+The handshake excludes disabled suites and fails with `SSLHandshakeException`
+if no usable suite remains. Unknown names and null entries cause `IllegalArgumentException`
+and leave the list unchanged.
 
 ## License
 

@@ -495,6 +495,11 @@ final class HiTlsEngine extends SSLEngine {
                 createConnection();
             } finally {
                 inNativeCall = false;
+                // An allocation or registration Error can escape before there is a connection.
+                if (conn == 0) {
+                    inboundClosed = true;
+                    outboundClosed = true;
+                }
             }
             // Lets a client queue its ClientHello; a server just reports that it needs input.
             if (TlsNative.status(nativeHandshake(null, 0)) == TlsNative.STATUS_OK) {
@@ -520,21 +525,21 @@ final class HiTlsEngine extends SSLEngine {
                 + " system property " + HiTlsNamedGroup.PROPERTY + ", jdk.tls.disabledAlgorithms,"
                 + " AlgorithmConstraints)");
         }
-        // (D)TLS 1.3 cannot do without a key exchange group, and neither can the ECDHE cipher
-        // suites of (D)TLS 1.2. openHiTLS does not build a ClientHello that offers either without one.
+        // All supported (D)TLS 1.2 suites use ECDHE. Version 1.3 can also use non-EC groups.
         boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13) && permits(protocol13)
             && HiTlsNamedGroup.anyFor13(activeGroups, dtls);
-        boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12) && permits(protocol12);
-        boolean curves12 = HiTlsNamedGroup.anyFor12(activeGroups, dtls);
+        boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12) && permits(protocol12)
+            && HiTlsNamedGroup.anyFor12(activeGroups, dtls);
         boolean suites13 = false;
         boolean suites12 = false;
         int maxOverhead = 0;
+        DisabledAlgorithms.Parsed policy = DisabledAlgorithms.currentParsed();
         int[] ids = new int[params.enabledCipherSuites.length];
         int count = 0;
         for (String name : params.enabledCipherSuites) {
             HiTlsCipherSuite suite = HiTlsCipherSuite.forName(name);
-            if (suite == null || !(suite.tls13 ? enabled13 : enabled12) || (suite.ecdhe && !curves12)
-                    || !permits(suite.name)) {
+            if (suite == null || !(suite.tls13 ? enabled13 : enabled12)
+                    || policy.disablesSuite(name) || !permits(name)) {
                 continue;
             }
             if (suite.tls13) {
@@ -547,22 +552,29 @@ final class HiTlsEngine extends SSLEngine {
         }
         if (count == 0) {
             throw new SSLHandshakeException("No appropriate protocol (every enabled cipher suite is"
-                + " ruled out by the enabled protocols, named groups, jdk.tls.disabledAlgorithms"
+                + " ruled out by the enabled protocols, named groups, provider policy, jdk.tls.disabledAlgorithms"
                 + " or AlgorithmConstraints)");
         }
-        HiTlsSignatureScheme.Selection schemes = DisabledAlgorithms.currentParsed().signatureSchemes(constraints);
+        HiTlsSignatureScheme.Selection schemes = policy.signatureSchemes(constraints);
         boolean client = params.clientMode;
         HiTlsSessionContext sessions = client ? context.clientSessionContext : context.serverSessionContext;
-        conn = TlsNative.connNew(sessions.nativeConfig(), client, dtls, suites13);
+        long created = TlsNative.connNew(sessions.nativeConfig(), client, dtls, suites13);
         // The cleanup thread frees under the engine's lock, so a handle is never released
         // while a native call that uses it is running (R-9).
-        connRef = NativeCleanup.register(this, conn, TlsNative::connFree, lock);
+        try {
+            connRef = NativeCleanup.register(this, created, TlsNative::connFree, lock);
+        } catch (RuntimeException | Error e) {
+            TlsNative.connFree(created);
+            throw e;
+        }
+        conn = created;
         handshakeSession = new HiTlsSession(sessions, getPeerHost(), getPeerPort(), dtls);
         handshakeSession.setSignatureSchemes(schemes);
         int version13Id = dtls ? TlsNative.VERSION_DTLS13 : TlsNative.VERSION_TLS13;
         int version12Id = dtls ? TlsNative.VERSION_DTLS12 : TlsNative.VERSION_TLS12;
         TlsNative.connSetVersions(conn, suites12 ? version12Id : version13Id, suites13 ? version13Id : version12Id);
-        TlsNative.connSetCipherSuites(conn, Arrays.copyOf(ids, count), !suites13);
+        int[] activeSuites = Arrays.copyOf(ids, count);
+        TlsNative.connSetCipherSuites(conn, activeSuites, !suites13);
         TlsNative.connSetNamedGroups(conn, groups);
         String[] handshakeSchemes = schemes.handshakeSchemes();
         if (handshakeSchemes != null) {
@@ -587,6 +599,7 @@ final class HiTlsEngine extends SSLEngine {
         }
 
         if (!client) {
+            callbacks.activeSuites = activeSuites;
             int mode = params.needClientAuth ? TlsNative.CLIENT_AUTH_REQUIRED
                 : params.wantClientAuth ? TlsNative.CLIENT_AUTH_OPTIONAL : TlsNative.CLIENT_AUTH_NONE;
             TlsNative.connSetClientAuth(conn, mode);
@@ -599,12 +612,8 @@ final class HiTlsEngine extends SSLEngine {
         String sniHostName = hostNameOf(clientServerNames);
         peerKey = HiTlsSessionContext.peerKey(getPeerHost(), getPeerPort());
         // Comes before the server name is set: the offer looks at the name kept in the session.
-        resumedFrom = sessions.offerResumable(conn, peerKey, params, sniHostName, !suites13, handshakeSession);
-        if (resumedFrom != null && !contains(ids, count, HiTlsCipherSuite.forName(resumedFrom.getCipherSuite()))) {
-            // The cached suite or its protocol was excluded from this connection.
-            TlsNative.connSetSession(conn, 0);
-            resumedFrom = null;
-        }
+        resumedFrom = sessions.offerResumable(conn, peerKey, params, activeSuites, sniHostName, !suites13,
+            handshakeSession);
         if (sniHostName != null) {
             TlsNative.connSetServerName(conn, sniHostName.getBytes(StandardCharsets.US_ASCII));
         }
@@ -615,15 +624,6 @@ final class HiTlsEngine extends SSLEngine {
         if (resumedFrom == null && !params.enableSessionCreation) {
             throw new SSLHandshakeException("No existing session to resume and session creation is disabled");
         }
-    }
-
-    private static boolean contains(int[] ids, int count, HiTlsCipherSuite suite) {
-        for (int i = 0; i < count; i++) {
-            if (suite != null && ids[i] == suite.id) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /** The server_name a client sends when the application did not configure one. */
@@ -1547,6 +1547,8 @@ final class HiTlsEngine extends SSLEngine {
 
     /** Upcalls from the stack. They run on the thread that is inside wrap or unwrap. */
     private final class NativeCallbacks implements TlsNative.Callbacks {
+        private int[] activeSuites;
+
         @Override
         public int verifyCertificateChain(byte[][] derChain) {
             try {
@@ -1740,7 +1742,7 @@ final class HiTlsEngine extends SSLEngine {
 
         @Override
         public long findSession(byte[] id) {
-            return context.serverSessionContext.findSession(id, handshakeSession);
+            return context.serverSessionContext.findSession(id, activeSuites, handshakeSession);
         }
 
         @Override

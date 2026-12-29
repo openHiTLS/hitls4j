@@ -15,19 +15,10 @@
 
 package org.openhitls.crypto.jsse;
 
-import static org.junit.Assert.assertArrayEquals;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.FilterInputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
@@ -43,9 +34,10 @@ import java.net.SocketException;
 import java.net.SocketOption;
 import java.net.SocketTimeoutException;
 import java.net.StandardSocketOptions;
+import java.security.AlgorithmParameters;
+import java.security.CryptoPrimitive;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
-import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -57,8 +49,6 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-
-import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 
 import javax.net.ssl.HandshakeCompletedEvent;
 import javax.net.ssl.KeyManager;
@@ -74,8 +64,18 @@ import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import org.junit.Test;
 import org.openhitls.crypto.BaseTest;
+import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 
 /** {@code SSLSocket} and {@code SSLServerSocket} over loopback TCP. */
 public class HiTlsSocketTest extends BaseTest {
@@ -682,6 +682,134 @@ public class HiTlsSocketTest extends BaseTest {
             peer.setSoTimeout(3000);
             accepted.close();
             assertEquals(-1, peer.getInputStream().read());
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void handshakeErrorClosesSocketAndRespectsAutoClose() throws Exception {
+        InetAddress local = InetAddress.getLoopbackAddress();
+        SSLSocketFactory factory = clientContext().getSocketFactory();
+        for (boolean autoClose : new boolean[] {true, false}) {
+            try (ServerSocket listener = new ServerSocket(0, 1, local);
+                 Socket plain = new Socket(local, listener.getLocalPort());
+                 Socket peer = listener.accept();
+                 SSLSocket socket = (SSLSocket) factory.createSocket(plain, "localhost", plain.getPort(), autoClose)) {
+                InternalError failure = new InternalError("handshake setup");
+                SSLParameters params = socket.getSSLParameters();
+                params.setAlgorithmConstraints(new HiTlsEngineTest.RejectAlgorithms() {
+                    @Override
+                    public boolean permits(Set<CryptoPrimitive> primitives, String algorithm,
+                            AlgorithmParameters parameters) {
+                        throw failure;
+                    }
+                });
+                socket.setSSLParameters(params);
+                socket.setSoTimeout(TIMEOUT);
+                assertSame(failure, assertThrows(InternalError.class, socket::startHandshake));
+                assertTrue(socket.isClosed());
+                assertEquals(autoClose, plain.isClosed());
+                peer.setSoTimeout(TIMEOUT);
+                if (!autoClose) {
+                    plain.getOutputStream().write(42);
+                }
+                assertEquals(autoClose ? -1 : 42, peer.getInputStream().read());
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("removal")
+    public void handshakeErrorSurvivesCloseError() throws Exception {
+        for (Error failure : new Error[] {new InternalError(), new ThreadDeath(), new AssertionError()}) {
+            Error cleanup = new AssertionError("close");
+            assertSame(failure, failHandshakeAndClose(failure, cleanup));
+            assertArrayEquals(new Throwable[] {cleanup}, failure.getSuppressed());
+        }
+        Error same = new AssertionError("both");
+        assertSame(same, failHandshakeAndClose(same, same));
+        assertEquals(0, same.getSuppressed().length);
+    }
+
+    @Test
+    @SuppressWarnings("removal")
+    public void fatalCloseErrorTakesPrecedenceOverNonfatalHandshakeError() throws Exception {
+        for (Error fatal : new Error[] {new InternalError(), new ThreadDeath()}) {
+            Error failure = new AssertionError("handshake");
+            assertSame(fatal, failHandshakeAndClose(failure, fatal));
+            assertArrayEquals(new Throwable[] {failure}, fatal.getSuppressed());
+        }
+    }
+
+    private static Error failHandshakeAndClose(Error failure, Error cleanup) throws Exception {
+        Socket plain = new Socket() {
+            @Override
+            public boolean isConnected() {
+                return true;
+            }
+
+            @Override
+            public OutputStream getOutputStream() {
+                throw failure;
+            }
+
+            @Override
+            public void close() throws IOException {
+                super.close();
+                throw cleanup;
+            }
+        };
+        try (SSLSocket socket = (SSLSocket) clientContext().getSocketFactory()
+                .createSocket(plain, "localhost", 443, true)) {
+            Error thrown = assertThrows(Error.class, socket::startHandshake);
+            assertTrue(socket.isClosed());
+            assertTrue(plain.isClosed());
+            return thrown;
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void alertWriteFailurePreservesHandshakeFailure() throws Exception {
+        for (String protocol : new String[] {TLS12, TLS13}) {
+            checkAlertWriteFailure(protocol, new AssertionError("alert"));
+            checkAlertWriteFailure(protocol, new InternalError("alert"));
+        }
+    }
+
+    private static void checkAlertWriteFailure(String protocol, Error writeFailure) throws Exception {
+        TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+        SSLContext client = TestPki.hitlsContext("TLS", null, trust.asArray());
+        try (EchoServer server = new EchoServer(serverContext(TestPki.untrustedServer()), null);
+             Socket plain = new Socket(InetAddress.getLoopbackAddress(), server.port()) {
+                 @Override
+                 public OutputStream getOutputStream() throws IOException {
+                     return new FilterOutputStream(super.getOutputStream()) {
+                         @Override
+                         public void write(byte[] bytes, int off, int len) throws IOException {
+                             if (trust.serverChecks.get() != 0) {
+                                 throw writeFailure;
+                             }
+                             out.write(bytes, off, len);
+                         }
+                     };
+                 }
+             };
+             SSLSocket socket = (SSLSocket) client.getSocketFactory()
+                 .createSocket(plain, "localhost", server.port(), true)) {
+            socket.setSoTimeout(TIMEOUT);
+            socket.setEnabledProtocols(new String[] {protocol});
+            Throwable handshake;
+            if (writeFailure instanceof InternalError) {
+                assertSame(writeFailure, assertThrows(InternalError.class, socket::startHandshake));
+                assertEquals(1, writeFailure.getSuppressed().length);
+                handshake = writeFailure.getSuppressed()[0];
+            } else {
+                handshake = assertThrows(SSLHandshakeException.class, socket::startHandshake);
+                assertTrue(Arrays.asList(handshake.getSuppressed()).contains(writeFailure));
+            }
+            assertTrue(hasCause(handshake, CertificateException.class));
+            assertTrue(socket.isClosed());
+            assertTrue(plain.isClosed());
+            assertEquals(0, nativeConnection(socket));
         }
     }
 

@@ -17,14 +17,15 @@ package org.openhitls.crypto.jce.param;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.security.AlgorithmParametersSpi;
 import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.InvalidParameterSpecException;
-import java.security.AlgorithmParametersSpi;
-import java.util.Map;
 import java.util.Arrays;
+import java.util.Map;
 
+import org.openhitls.crypto.jce.spec.ECNamedCurveSpec;
 import org.openhitls.crypto.jce.util.ECCurveRegistry;
 import org.openhitls.crypto.jce.util.ECUtil;
 
@@ -39,13 +40,13 @@ public class ECParameters extends AlgorithmParametersSpi {
         throws InvalidParameterSpecException {
         if (paramSpec instanceof ECParameterSpec) {
             ECParameterSpec newSpec = (ECParameterSpec)paramSpec;
-            String newName = canonicalCurveName(getCurveName(newSpec));
+            String newName = getCurveName(newSpec);
             ecParameterSpec = newSpec;
             name = newName;
         } else if (paramSpec instanceof ECGenParameterSpec) {
-            String newName = canonicalCurveName(((ECGenParameterSpec)paramSpec).getName());
-            ecParameterSpec = ECCurveRegistry.getNamedCurve(newName);
-            name = newName;
+            ECNamedCurveSpec newSpec = getNamedCurve(((ECGenParameterSpec)paramSpec).getName());
+            ecParameterSpec = newSpec;
+            name = newSpec.getName();
         } else {
             throw new InvalidParameterSpecException("ECParameterSpec or ECGenParameterSpec required");
         }
@@ -120,17 +121,24 @@ public class ECParameters extends AlgorithmParametersSpi {
         return ECCurveRegistry.getNamedCurves();
     }
 
-    private static String canonicalCurveName(String curveName) throws InvalidParameterSpecException {
+    private static ECNamedCurveSpec getNamedCurve(String curveName) throws InvalidParameterSpecException {
         try {
-            return ECCurveRegistry.canonicalName(curveName);
-        } catch (RuntimeException e) {
+            return ECCurveRegistry.getNamedCurve(curveName);
+        } catch (IllegalArgumentException e) {
             throw new InvalidParameterSpecException("Unknown curve name: " + curveName);
         }
     }
 
     private static String getCurveName(ECParameterSpec params) throws InvalidParameterSpecException {
         try {
-            return ECUtil.getCurveName(params);
+            String canonical = ECUtil.getCurveName(params);
+            if (params instanceof ECNamedCurveSpec) {
+                String id = ((ECNamedCurveSpec)params).getName();
+                if (canonical.equals(ECCurveRegistry.getNameForOid(id))) {
+                    return id;
+                }
+            }
+            return canonical;
         } catch (RuntimeException e) {
             InvalidParameterSpecException exception =
                     new InvalidParameterSpecException("Unsupported EC parameters");

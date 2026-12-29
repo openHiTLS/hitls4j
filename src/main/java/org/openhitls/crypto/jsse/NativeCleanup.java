@@ -17,9 +17,14 @@ package org.openhitls.crypto.jsse;
 
 import java.lang.ref.PhantomReference;
 import java.lang.ref.ReferenceQueue;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.security.PrivilegedAction;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongConsumer;
 
 /**
@@ -34,12 +39,12 @@ import java.util.function.LongConsumer;
  * reference to the owner: a registration keeps its owner weakly reachable, and a strong one
  * would keep it alive forever. {@code TlsNative::connFree} and friends have that shape.</p>
  *
- * <p>The daemon worker survives interrupts. If it cannot run, new engines drain the queue
- * before taking any engine or session lock. A registration may already hold one of those
- * locks, so it must never run another owner's cleanup.</p>
+ * <p>The daemon worker survives interrupts. New engines retry a failed worker and, if
+ * necessary, drain the queue before taking any engine or session lock. A registration may
+ * already hold one of those locks, so it must never run another owner's cleanup.</p>
  */
 final class NativeCleanup {
-    private static volatile boolean workerUnavailable;
+    private static final Worker WORKER = new Worker(NativeCleanup::newWorker);
 
     private NativeCleanup() {
     }
@@ -59,16 +64,55 @@ final class NativeCleanup {
      * owner, or the owner would stay reachable forever; a dedicated lock object does.
      */
     static Registration register(Object owner, long handle, LongConsumer free, Object lock) {
-        Registration registration = new Registration(owner, handle, free, lock);
-        if (handle != 0) {
-            Registration.PENDING.add(registration);
-        }
-        return registration;
+        return WORKER.register(owner, handle, free, lock);
+    }
+
+    static void prepareWorker() {
+        WORKER.startIfNeeded();
     }
 
     static void drainIfWorkerUnavailable() {
-        if (workerUnavailable) {
-            Registration.drainQueue();
+        WORKER.retry();
+    }
+
+    // Limit the inherited access control context to the provider, even on the first application call.
+    @SuppressWarnings("removal")
+    static Thread newWorker(Runnable task) {
+        return java.security.AccessController.doPrivileged((PrivilegedAction<Thread>) () -> {
+            ThreadGroup root = Thread.currentThread().getThreadGroup();
+            while (root.getParent() != null) {
+                root = root.getParent();
+            }
+            try {
+                Thread worker = withoutThreadLocals(root, task);
+                worker.setDaemon(true);
+                worker.setContextClassLoader(null);
+                return worker;
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("Cannot create an isolated cleanup thread", e);
+            }
+        });
+    }
+
+    private static Thread withoutThreadLocals(ThreadGroup root, Runnable task) throws ReflectiveOperationException {
+        String name = "hitls4j-native-cleanup";
+        try {
+            return Thread.class.getConstructor(ThreadGroup.class, Runnable.class, String.class, long.class,
+                boolean.class).newInstance(root, task, name, 0L, false);
+        } catch (InvocationTargetException e) {
+            // Let Worker.start() handle constructor errors as it does on Java 8.
+            Throwable cause = e.getCause();
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw e;
+        } catch (NoSuchMethodException e) {
+            // Java 8 has no opt-out constructor. Clear only the unstarted child's copy.
+            Field locals = Thread.class.getDeclaredField("inheritableThreadLocals");
+            locals.setAccessible(true);
+            Thread worker = new Thread(root, task, name);
+            locals.set(worker, null);
+            return worker;
         }
     }
 
@@ -81,19 +125,14 @@ final class NativeCleanup {
          */
         private static final Set<Registration> PENDING =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
-        private static final ReferenceQueue<Object> QUEUE = new ReferenceQueue<>();
-
-        static {
-            startWorker();
-        }
 
         /** The monitor of the owner, under which the handle is freed; may be null. */
         private final Object lock;
         private volatile long handle;
         private volatile LongConsumer free;
 
-        private Registration(Object owner, long handle, LongConsumer free, Object lock) {
-            super(owner, QUEUE);
+        private Registration(Object owner, ReferenceQueue<Object> queue, long handle, LongConsumer free, Object lock) {
+            super(owner, queue);
             this.handle = handle;
             this.free = free;
             this.lock = lock;
@@ -101,49 +140,91 @@ final class NativeCleanup {
 
         /** Stops the worker from freeing state that the owner has already released itself. */
         void cancel() {
-            PENDING.remove(this);
             handle = 0;
             free = null;
+            PENDING.remove(this);
+        }
+    }
+
+    static final class Worker {
+        private final ReferenceQueue<Object> queue = new ReferenceQueue<>();
+        private final ThreadFactory factory;
+        private final AtomicBoolean starting = new AtomicBoolean();
+        private volatile boolean attempted;
+        private volatile Thread thread;
+
+        Worker(ThreadFactory factory) {
+            this.factory = factory;
         }
 
-        /**
-         * Starts the worker that frees what the application has lost. A thread of the
-         * root group with no context class loader: whichever application happens to create
-         * the first connection must not be pinned by a thread that never exits. If it
-         * cannot start — the thread limit, an out of memory — the class stays usable, and
-         * new engines do the work in {@link NativeCleanup#drainIfWorkerUnavailable()}.
-         */
-        private static void startWorker() {
+        private void startIfNeeded() {
+            if (!attempted) {
+                start();
+            }
+        }
+
+        Registration register(Object owner, long handle, LongConsumer free, Object lock) {
+            startIfNeeded();
+            Registration registration = new Registration(owner, queue, handle, free, lock);
+            if (handle != 0) {
+                try {
+                    Registration.PENDING.add(registration);
+                } catch (RuntimeException | Error e) {
+                    // The caller still owns the handle if registration fails.
+                    registration.cancel();
+                    throw e;
+                }
+            }
+            return registration;
+        }
+
+        private boolean running() {
+            Thread current = thread;
+            return current != null && current.isAlive();
+        }
+
+        @SuppressWarnings("removal")
+        private boolean start() {
+            // Java 8 can reenter retry() from childValue(). Leave startup and fallback to the first caller.
+            if (!starting.compareAndSet(false, true)) {
+                return true;
+            }
             try {
-                Thread worker = new Thread(rootGroup(), () -> {
-                    try {
-                        drainForever();
-                    } finally {
-                        workerUnavailable = true;
-                    }
-                }, "hitls4j-native-cleanup");
-                worker.setDaemon(true);
-                worker.setContextClassLoader(null);
+                if (running()) {
+                    return true;
+                }
+                attempted = true;
+                Thread worker = factory.newThread(this::drainForever);
+                if (worker == null) {
+                    return false;
+                }
                 worker.start();
+                thread = worker;
+                return true;
+            } catch (OutOfMemoryError e) {
+                // Thread.start() can hit the native thread limit.
+                return false;
+            } catch (ThreadDeath | VirtualMachineError fatal) {
+                throw fatal;
             } catch (Throwable e) {
-                workerUnavailable = true;
+                // On Java 8, thread construction can run arbitrary application childValue() callbacks.
+                return false;
+            } finally {
+                starting.set(false);
             }
         }
 
-        /** The outermost thread group, so the worker is not tied to any application's. */
-        private static ThreadGroup rootGroup() {
-            ThreadGroup group = Thread.currentThread().getThreadGroup();
-            while (group.getParent() != null) {
-                group = group.getParent();
+        void retry() {
+            if (attempted && !running() && !start()) {
+                drainQueue();
             }
-            return group;
         }
 
-        private static void drainForever() {
+        private void drainForever() {
             while (true) {
                 Registration registration;
                 try {
-                    registration = (Registration) QUEUE.remove();
+                    registration = (Registration) queue.remove();
                 } catch (InterruptedException e) {
                     // Not a reason to stop: the state this thread guards would leak for
                     // good, and the interrupt is not needed for anything. The status is
@@ -156,15 +237,15 @@ final class NativeCleanup {
             }
         }
 
-        private static void drainQueue() {
+        private void drainQueue() {
             Registration registration;
-            while ((registration = (Registration) QUEUE.poll()) != null) {
+            while ((registration = (Registration) queue.poll()) != null) {
                 process(registration);
             }
         }
 
         private static void process(Registration registration) {
-            PENDING.remove(registration);
+            Registration.PENDING.remove(registration);
             long handle = registration.handle;
             LongConsumer free = registration.free;
             registration.handle = 0;
