@@ -15,21 +15,28 @@
 
 package org.openhitls.crypto.jsse;
 
+import java.io.IOError;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.ServiceConfigurationError;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
-
-import java.util.Arrays;
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-
 import org.junit.Test;
 
 /**
@@ -81,6 +88,188 @@ public class NativeCleanupTest {
         }
         assertSame("the worker must be created in the root thread group",
             root, worker.getThreadGroup());
+    }
+
+    @Test
+    public void workerDoesNotInheritApplicationState() throws Exception {
+        InheritableThreadLocal<Object> local = new InheritableThreadLocal<>();
+        local.set(this);
+        try {
+            AtomicReference<Object> seen = new AtomicReference<>(this);
+            Thread worker = NativeCleanup.newWorker(() -> seen.set(local.get()));
+            worker.start();
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+            assertNull(seen.get());
+            assertSame(this, local.get());
+        } finally {
+            local.remove();
+        }
+    }
+
+    @Test
+    public void workerCreationPreservesThreadConstructorErrors() throws Exception {
+        InternalError failure = new InternalError("parent class loader");
+        AtomicBoolean queried = new AtomicBoolean();
+        FutureTask<Thread> creation = new FutureTask<>(() -> NativeCleanup.newWorker(() -> {}));
+        Thread parent = new Thread(creation) {
+            @Override
+            public ClassLoader getContextClassLoader() {
+                if (Thread.currentThread() != this) {
+                    return super.getContextClassLoader();
+                }
+                queried.set(true);
+                throw failure;
+            }
+        };
+        parent.start();
+        try {
+            Thread worker = creation.get(5, TimeUnit.SECONDS);
+            // Newer JDKs skip the parent's loader when inheritance is disabled.
+            assertFalse(queried.get());
+            assertNull(worker.getContextClassLoader());
+        } catch (ExecutionException e) {
+            assertSame(failure, e.getCause());
+        }
+    }
+
+    @Test
+    public void fallbackDrainsOutsideRegistration() {
+        NativeCleanup.Worker worker = new NativeCleanup.Worker(task -> {
+            throw new SecurityException("worker unavailable");
+        });
+        Object first = new Object();
+        Object second = new Object();
+        List<Long> freed = new CopyOnWriteArrayList<>();
+        AtomicBoolean locked = new AtomicBoolean();
+        NativeCleanup.Registration one = worker.register(this, 1, handle -> {
+            locked.set(Thread.holdsLock(first) && !Thread.holdsLock(second));
+            freed.add(handle);
+        }, first);
+        assertTrue(one.enqueue());
+        synchronized (second) {
+            NativeCleanup.Registration cancelled = worker.register(this, 2, freed::add, second);
+            cancelled.cancel();
+            assertTrue(cancelled.enqueue());
+            assertTrue(worker.register(this, 3, handle -> {
+                throw new IllegalStateException();
+            }, second).enqueue());
+            assertTrue(freed.isEmpty());
+        }
+        worker.retry();
+        assertEquals(Arrays.asList(1L), freed);
+        assertTrue(locked.get());
+    }
+
+    @Test
+    public void firstStartIgnoresReentrantRetry() {
+        checkReentrantRetry(1);
+    }
+
+    @Test
+    public void restartIgnoresReentrantRetry() {
+        checkReentrantRetry(2);
+    }
+
+    private void checkReentrantRetry(int reenterOn) {
+        AtomicReference<NativeCleanup.Worker> current = new AtomicReference<>();
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean freed = new AtomicBoolean();
+        AtomicBoolean drainedDuringStart = new AtomicBoolean();
+        NativeCleanup.Worker worker = new NativeCleanup.Worker(task -> {
+            if (attempts.incrementAndGet() == reenterOn) {
+                current.get().retry();
+                drainedDuringStart.set(freed.get());
+            }
+            return null;
+        });
+        current.set(worker);
+        NativeCleanup.Registration pending = worker.register(this, 1, handle -> freed.set(true), null);
+        assertEquals(1, attempts.get());
+        assertTrue(pending.enqueue());
+        worker.retry();
+        assertEquals(2, attempts.get());
+        assertFalse(drainedDuringStart.get());
+        assertTrue(freed.get());
+    }
+
+    @Test
+    public void threadFactoryAssertionFallsBackToCaller() {
+        checkThreadFactoryFallback(new AssertionError("childValue failed"));
+    }
+
+    @Test
+    public void threadFactoryServiceErrorFallsBackToCaller() {
+        checkThreadFactoryFallback(new ServiceConfigurationError("provider unavailable"));
+    }
+
+    @Test
+    public void threadFactoryIoErrorFallsBackToCaller() {
+        checkThreadFactoryFallback(new IOError(new IOException("read failed")));
+    }
+
+    private void checkThreadFactoryFallback(Error failure) {
+        NativeCleanup.Worker worker = new NativeCleanup.Worker(task -> {
+            throw failure;
+        });
+        AtomicInteger freed = new AtomicInteger();
+        NativeCleanup.Registration pending = worker.register(this, 1, handle -> freed.incrementAndGet(), null);
+        assertTrue(pending.enqueue());
+        assertEquals(0, freed.get());
+        worker.retry();
+        assertEquals(1, freed.get());
+        worker.retry();
+        assertEquals(1, freed.get());
+    }
+
+    @Test
+    @SuppressWarnings("removal")
+    public void threadFactoryPropagatesFatalErrors() {
+        for (Error failure : new Error[] {new ThreadDeath(), new InternalError()}) {
+            NativeCleanup.Worker worker = new NativeCleanup.Worker(task -> {
+                throw failure;
+            });
+            assertSame(failure, assertThrows(Error.class, () -> worker.register(this, 0, ignored -> {}, null)));
+            assertSame(failure, assertThrows(Error.class, worker::retry));
+        }
+    }
+
+    @Test
+    public void concurrentRetriesStartOneWorkerAndRecoverAfterExit() throws Exception {
+        AtomicInteger starts = new AtomicInteger();
+        AtomicReference<Thread> started = new AtomicReference<>();
+        CountDownLatch finish = new CountDownLatch(1);
+        NativeCleanup.Worker worker = new NativeCleanup.Worker(task -> {
+            if (starts.incrementAndGet() == 1) {
+                throw new OutOfMemoryError("simulated thread limit");
+            }
+            Thread thread = new Thread(() -> {
+                try {
+                    finish.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            started.set(thread);
+            return thread;
+        });
+        worker.register(this, 1, ignored -> {}, null).cancel();
+        assertEquals(1, starts.get());
+        try {
+            Thread retry = new Thread(worker::retry);
+            retry.start();
+            worker.retry();
+            retry.join(5000);
+            assertFalse(retry.isAlive());
+            assertEquals(2, starts.get());
+            assertTrue(started.get().isAlive());
+        } finally {
+            finish.countDown();
+        }
+        started.get().join(5000);
+        worker.retry();
+        assertEquals(3, starts.get());
+        started.get().join(5000);
     }
 
     @Test

@@ -15,16 +15,6 @@
 
 package org.openhitls.crypto.jsse;
 
-import static org.junit.Assert.assertArrayEquals;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNotSame;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
-
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -56,7 +46,9 @@ import javax.net.ssl.SNIServerName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSessionContext;
@@ -64,6 +56,16 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -204,6 +206,9 @@ public class HiTlsContextTest extends BaseTest {
             assertEquals(protocol, supported.length, new HashSet<>(Arrays.asList(supported)).size());
             for (String suite : defaults) {
                 assertFalse(suite, suite.contains("_CBC_"));
+            }
+            for (String suite : supported) {
+                assertFalse(suite, suite.startsWith("TLS_DHE_"));
                 assertFalse(suite, suite.startsWith("TLS_RSA_WITH_"));
             }
             SSLEngine engine = context.createSSLEngine();
@@ -227,6 +232,62 @@ public class HiTlsContextTest extends BaseTest {
         SSLServerSocketFactory serverSocketFactory = context.getServerSocketFactory();
         assertArrayEquals(defaults, serverSocketFactory.getDefaultCipherSuites());
         assertArrayEquals(supported, serverSocketFactory.getSupportedCipherSuites());
+    }
+
+    @Test
+    public void obsoleteSuitesCannotBeOfferedOrSelected() throws Exception {
+        String dhe = "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256";
+        String rsa = "TLS_RSA_WITH_AES_128_GCM_SHA256";
+        List<String> suites = new ArrayList<>();
+        if (TlsNative.cipherSuiteName(0x009e) != null) {
+            suites.add(dhe);
+        }
+        if (TlsNative.cipherSuiteName(0x009c) != null) {
+            suites.add(rsa);
+        }
+        suites.add("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256");
+        String[] configured = suites.toArray(new String[0]);
+        for (boolean dtls : new boolean[] {false, true}) {
+            String family = dtls ? "DTLS" : "TLS";
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.RSA)),
+                TestPki.trustRoot());
+            for (boolean explicit : new boolean[] {false, true}) {
+                SSLContext client = TestPki.hitlsContext(family, null, TestPki.trustRoot());
+                EnginePair pair = dtls ? EnginePair.dtls(client, server) : EnginePair.tls(client, server);
+                pair.server.setEnabledProtocols(new String[] {family + "v1.2"});
+                if (explicit) {
+                    pair.client.setEnabledCipherSuites(configured);
+                    assertArrayEquals(configured, pair.client.getEnabledCipherSuites());
+                }
+                HelloTrace trace = HelloTrace.attach(pair);
+                pair.handshake();
+                assertFalse(family, trace.read().clientHellos.isEmpty());
+                for (HelloTrace.Hello hello : trace.clientHellos) {
+                    assertTrue(hello.cipherSuites.contains(0xc02f));
+                    assertFalse(hello.cipherSuites.contains(0x009e));
+                    assertFalse(hello.cipherSuites.contains(0x009c));
+                    for (int id : hello.cipherSuites) {
+                        String suite = TlsNative.cipherSuiteName(id);
+                        if (suite != null) {
+                            assertFalse(suite, suite.startsWith("TLS_DHE_") || suite.startsWith("TLS_RSA_WITH_"));
+                        }
+                    }
+                }
+                assertTrue(pair.server.getSession().getCipherSuite().startsWith("TLS_ECDHE_RSA_"));
+                pair.close(pair.client);
+            }
+            for (String obsolete : new String[] {dhe, rsa}) {
+                SSLEngine engine = server.createSSLEngine();
+                engine.setUseClientMode(false);
+                String[] only = {obsolete};
+                if (suites.contains(obsolete)) {
+                    engine.setEnabledCipherSuites(only);
+                    assertThrows(SSLHandshakeException.class, engine::beginHandshake);
+                } else {
+                    assertThrows(IllegalArgumentException.class, () -> engine.setEnabledCipherSuites(only));
+                }
+            }
+        }
     }
 
     @Test
@@ -339,6 +400,49 @@ public class HiTlsContextTest extends BaseTest {
         assertArrayEquals(TLS_PROTOCOLS, engine.getEnabledProtocols());
         assertArrayEquals(clientContext().getDefaultSSLParameters().getCipherSuites(),
             engine.getEnabledCipherSuites());
+    }
+
+    @Test
+    public void rejectedProtocolsPreserveSuitesForHandshake() throws Exception {
+        String[] suites = {"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"};
+        SSLParameters invalid = new SSLParameters(new String[0], new String[] {"TLSv9.9"});
+        for (String family : new String[] {"TLS", "DTLS"}) {
+            SSLContext client = TestPki.hitlsContext(family, null, TestPki.trustRoot());
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+                TestPki.trustRoot());
+            EnginePair pair = pair(client, server, 4433, family + "v1.2");
+            for (SSLEngine engine : new SSLEngine[] {pair.client, pair.server}) {
+                engine.setEnabledCipherSuites(suites);
+                assertThrows(IllegalArgumentException.class, () -> engine.setSSLParameters(invalid));
+                assertArrayEquals(family, suites, engine.getEnabledCipherSuites());
+            }
+            pair.handshake();
+            assertEquals(family, suites[0], pair.client.getSession().getCipherSuite());
+            pair.close(pair.client);
+        }
+    }
+
+    @Test
+    public void rejectedAlpnPreservesSocketParameters() throws Exception {
+        SSLParameters invalid = new SSLParameters(null, new String[] {"TLSv1.2"});
+        org.junit.Assume.assumeTrue("no ALPN API on this runtime",
+            PlatformApi.getApplicationProtocols(invalid) != null);
+        invalid.setNeedClientAuth(true);
+        invalid.setEndpointIdentificationAlgorithm("HTTPS");
+        invalid.setUseCipherSuitesOrder(false);
+        PlatformApi.setApplicationProtocols(invalid, new String[] {String.join("", Collections.nCopies(256, "a"))});
+        SSLContext context = clientContext();
+        try (SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket();
+                SSLServerSocket listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket()) {
+            assertThrows(IllegalArgumentException.class, () -> socket.setSSLParameters(invalid));
+            assertThrows(IllegalArgumentException.class, () -> listener.setSSLParameters(invalid));
+            for (SSLParameters read : new SSLParameters[] {socket.getSSLParameters(), listener.getSSLParameters()}) {
+                assertArrayEquals(TLS_PROTOCOLS, read.getProtocols());
+                assertFalse(read.getNeedClientAuth());
+                assertNull(read.getEndpointIdentificationAlgorithm());
+                assertTrue(read.getUseCipherSuitesOrder());
+            }
+        }
     }
 
     @Test
@@ -1007,6 +1111,42 @@ public class HiTlsContextTest extends BaseTest {
     }
 
     @Test
+    public void serverResumptionRequiresAnActiveCipherSuite() throws Exception {
+        String first = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
+        String second = "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384";
+        for (boolean dtls : new boolean[] {false, true}) {
+            String family = dtls ? "DTLS" : "TLS";
+            String[] protocols = {family + "v1.2"};
+            TestPki.CountingTrustManager trust = new TestPki.CountingTrustManager(TestPki.trustRoot());
+            SSLContext client = TestPki.hitlsContext(family, null, trust.asArray());
+            SSLContext server = TestPki.hitlsContext(family, TestPki.keyManagers(TestPki.server(TestPki.EC)),
+                TestPki.trustRoot());
+            // Change the server list, then narrow it with constraints, then resume the permitted session.
+            String[] expected = {first, second, first, first};
+            int[] checks = {1, 2, 3, 3};
+            for (int i = 0; i < expected.length; i++) {
+                EnginePair pair = dtls ? EnginePair.dtls(client, server) : EnginePair.tls(client, server);
+                pair.client.setEnabledProtocols(protocols);
+                pair.server.setEnabledProtocols(protocols);
+                pair.client.setEnabledCipherSuites(new String[] {first, second});
+                if (i < 2) {
+                    pair.server.setEnabledCipherSuites(new String[] {expected[i]});
+                } else {
+                    SSLParameters params = pair.server.getSSLParameters();
+                    params.setCipherSuites(new String[] {second, first});
+                    params.setAlgorithmConstraints(new HiTlsEngineTest.RejectAlgorithms(second));
+                    pair.server.setSSLParameters(params);
+                }
+                pair.handshake();
+                assertEquals(family, expected[i], pair.server.getSession().getCipherSuite());
+                assertEquals(family, expected[i], pair.client.getSession().getCipherSuite());
+                assertEquals(family, checks[i], trust.serverChecks.get());
+                pair.close(pair.client);
+            }
+        }
+    }
+
+    @Test
     public void serverInvalidationCoversAllViewsOfTheSameSessionId() throws Exception {
         for (boolean dtls : new boolean[] {false, true}) {
             String family = dtls ? "DTLS" : "TLS";
@@ -1221,6 +1361,10 @@ public class HiTlsContextTest extends BaseTest {
             assertSame(provider, SSLContext.getInstance("TLS").getProvider());
             assertSame(provider, SSLContext.getInstance("TLSv1.3").getProvider());
             assertSame(provider, SSLContext.getInstance("DTLS").getProvider());
+            if (Security.getProvider("SunJSSE") != null) {
+                assertTls12RsaInterop(HITLS, "SunJSSE");
+                assertTls12RsaInterop("SunJSSE", HITLS);
+            }
 
             DisabledAlgorithms.Parsed curves = DisabledAlgorithms.parse("include jdk.disabled.namedCurves",
                 "X9.62 c2tnb191v1, " + curve + ", Unavailable Curve");
@@ -1251,5 +1395,19 @@ public class HiTlsContextTest extends BaseTest {
         }
         assertArrayEquals(before, Security.getProviders());
         assertSame(originalTls, SSLContext.getInstance("TLS").getProvider());
+    }
+
+    private static void assertTls12RsaInterop(String client, String server) throws Exception {
+        SSLContext clientContext = TestPki.context("TLS", client, null, TestPki.trustRoot());
+        SSLContext serverContext = TestPki.context("TLS", server,
+            TestPki.keyManagers(TestPki.server(TestPki.RSA)), TestPki.trustRoot());
+        EnginePair pair = EnginePair.tls(clientContext, serverContext);
+        pair.client.setEnabledProtocols(new String[] {"TLSv1.2"});
+        pair.server.setEnabledProtocols(new String[] {"TLSv1.2"});
+        pair.handshake();
+        assertTrue(pair.client.getSession().getCipherSuite().startsWith("TLS_ECDHE_RSA_"));
+        assertArrayEquals(new byte[] {1}, pair.transfer(pair.client, new byte[] {1}));
+        assertArrayEquals(new byte[] {2}, pair.transfer(pair.server, new byte[] {2}));
+        pair.close(pair.client);
     }
 }

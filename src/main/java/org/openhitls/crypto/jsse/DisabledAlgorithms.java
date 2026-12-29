@@ -22,7 +22,6 @@ import java.security.AlgorithmParameters;
 import java.security.CryptoPrimitive;
 import java.security.GeneralSecurityException;
 import java.security.Provider;
-import java.security.ProviderException;
 import java.security.PublicKey;
 import java.security.Security;
 import java.security.cert.CertificateException;
@@ -50,6 +49,7 @@ import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLHandshakeException;
 
+import org.openhitls.crypto.jce.provider.HiTls4jProvider;
 import org.openhitls.crypto.jce.util.ECCurveRegistry;
 
 /**
@@ -72,11 +72,11 @@ import org.openhitls.crypto.jce.util.ECCurveRegistry;
  * <p>Signature restrictions can target handshake or certificate signatures by scheme name,
  * key algorithm or JCA signature name. Plain names apply to both operations.</p>
  *
- * <p>Certificate conditions within an entry are conjoined. Separate entries apply
+ * <p>Key conditions within an entry are conjoined. Separate entries apply
  * independently. A {@code denyAfter} date starts at midnight UTC. Certificate path conditions such
  * as {@code jdkCA} and {@code usage TLSServer} do not restrict TLS keys. Unknown
- * condition keywords fail parsing. The key size floor does not reach the Diffie-Hellman
- * parameters of a handshake, which the native stack governs.</p>
+ * condition keywords fail parsing. Size rules cover named groups, including the classical
+ * part of a hybrid. The native stack governs peer-supplied TLS 1.2 DH parameters.</p>
  *
  * <p>For a plain {@code X509TrustManager}, the provider checks signatures, key algorithms,
  * sizes and named curves, skipping a final certificate listed among the accepted issuers.
@@ -132,6 +132,7 @@ final class DisabledAlgorithms {
         private final Set<String> certificateSignatures;
         private final Map<String, List<CertificateRule>> rules;
         private final List<ECParameterSpec> curves;
+        private final boolean datedSigningCurves;
         private volatile HiTlsSignatureScheme.Selection defaultSignatures;
 
         Parsed(Builder builder) {
@@ -142,6 +143,8 @@ final class DisabledAlgorithms {
             certificateSignatures = builder.certificateSignatures;
             rules = builder.rules;
             curves = builder.curves;
+            datedSigningCurves = rules.getOrDefault("EC", Collections.emptyList()).stream()
+                .anyMatch(rule -> rule.denyAfter != Long.MIN_VALUE);
         }
 
         boolean permitsCurve(ECParameterSpec key) {
@@ -159,7 +162,7 @@ final class DisabledAlgorithms {
             if (name == null) {
                 return false;
             }
-            String upper = name.toUpperCase(Locale.ROOT);
+            String upper = policyName(name);
             if (names.contains(upper)) {
                 return true;
             }
@@ -177,8 +180,8 @@ final class DisabledAlgorithms {
         }
 
         HiTlsSignatureScheme.Selection signatureSchemes(AlgorithmConstraints constraints) throws SSLHandshakeException {
-            // Cache only selections independent of application callbacks.
-            if (constraints != null) {
+            // A cached selection must not outlive a denyAfter boundary.
+            if (constraints != null || datedSigningCurves) {
                 return HiTlsSignatureScheme.select(this, constraints);
             }
             HiTlsSignatureScheme.Selection selection = defaultSignatures;
@@ -191,24 +194,17 @@ final class DisabledAlgorithms {
 
         boolean disablesSignature(String scheme, String key, String algorithm, boolean handshake) {
             Set<String> scoped = handshake ? handshakeSignatures : certificateSignatures;
-            return scoped.contains(scheme.toUpperCase(Locale.ROOT)) || scoped.contains(key.toUpperCase(Locale.ROOT))
+            return scoped.contains(policyName(scheme)) || scoped.contains(key.toUpperCase(Locale.ROOT))
                 || scoped.contains(algorithm.toUpperCase(Locale.ROOT));
         }
 
         boolean permitsSigningCurve(String curve) {
-            if (disables(curve)) {
+            if (disables(curve) || disables("EC")) {
                 return false;
             }
-            List<CertificateRule> entries = rules.get("EC");
-            if (entries != null && ECCurveRegistry.getOid(curve) != null) {
-                int bits = ECCurveRegistry.getNamedCurve(curve).getOrder().bitLength();
-                for (CertificateRule entry : entries) {
-                    if (entry.matchesCurve(bits)) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            String name = curveName(curve);
+            return ECCurveRegistry.getOid(name) == null
+                || permitsKey("EC", ECCurveRegistry.getNamedCurve(name).getOrder().bitLength());
         }
 
         /**
@@ -232,7 +228,7 @@ final class DisabledAlgorithms {
         }
 
         boolean permitsKey(String algorithm, int bits) {
-            List<CertificateRule> entries = rules.get(algorithm.toUpperCase(Locale.ROOT));
+            List<CertificateRule> entries = rules.get(policyName(algorithm));
             if (entries != null) {
                 for (CertificateRule entry : entries) {
                     if (entry.matches(bits)) {
@@ -250,10 +246,6 @@ final class DisabledAlgorithms {
 
         boolean matches(int bits) {
             return (denyAfter == Long.MIN_VALUE || System.currentTimeMillis() >= denyAfter) && matchesSize(bits);
-        }
-
-        boolean matchesCurve(int bits) {
-            return denyAfter == Long.MIN_VALUE && matchesSize(bits);
         }
 
         private boolean matchesSize(int bits) {
@@ -306,36 +298,111 @@ final class DisabledAlgorithms {
         }
     }
 
+    private static String policyName(String name) {
+        String upper = name.toUpperCase(Locale.ROOT);
+        switch (upper) {
+            case "RSA_SHA224":
+                return "RSA_PKCS1_SHA224";
+            case "CURVESM2":
+                return "SM2P256V1";
+            case "DIFFIEHELLMAN":
+                return "DH";
+            default:
+                return upper;
+        }
+    }
+
+    // SunEC on Java 8 and 11 looks up these names case-sensitively.
+    private static String curveName(String name) {
+        if ("curveSM2".equalsIgnoreCase(name)) {
+            return "sm2p256v1";
+        }
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("secp") || lower.startsWith("sect")) {
+            return lower;
+        }
+        if (lower.startsWith("brainpoolp")) {
+            return "brainpoolP" + lower.substring("brainpoolP".length());
+        }
+        if (lower.startsWith("x9.62 ")) {
+            return "X" + lower.substring(1);
+        }
+        return lower.startsWith("nist ") ? name.toUpperCase(Locale.ROOT) : name;
+    }
+
     private static ECParameterSpec curveParameters(String name) {
+        name = curveName(name);
         if (ECCurveRegistry.getOid(name) != null) {
             return ECCurveRegistry.getNamedCurve(name);
         }
+        CurveParameters curve = lookupCurve(name);
+        return curve == null ? null : curve.spec;
+    }
+
+    static AlgorithmParameters ecParameters(String name) {
+        name = curveName(name);
+        CurveParameters curve = lookupCurve(name);
+        if (curve == null && ECCurveRegistry.getOid(name) != null) {
+            // SSLContext.getInstance(protocol, provider) does not require global registration.
+            curve = lookupCurve(name, LocalProvider.INSTANCE);
+        }
+        return curve == null ? null : curve.parameters;
+    }
+
+    private static final class LocalProvider {
+        static final Provider INSTANCE = new HiTls4jProvider();
+    }
+
+    private static final class CurveParameters {
+        final AlgorithmParameters parameters;
+        final ECParameterSpec spec;
+
+        CurveParameters(String name, Provider provider) throws GeneralSecurityException {
+            parameters = AlgorithmParameters.getInstance("EC", provider);
+            parameters.init(new ECGenParameterSpec(name));
+            spec = parameters.getParameterSpec(ECParameterSpec.class);
+        }
+    }
+
+    private static CurveParameters lookupCurve(String name) {
         // A provider ahead of the JDK's may support only a subset of its curves.
         for (Provider provider : Security.getProviders()) {
-            try {
-                if (provider.getService("AlgorithmParameters", "EC") == null) {
-                    continue;
-                }
-                AlgorithmParameters ec = AlgorithmParameters.getInstance("EC", provider);
-                ec.init(new ECGenParameterSpec(name));
-                return ec.getParameterSpec(ECParameterSpec.class);
-            } catch (GeneralSecurityException | ProviderException e) {
-                // Another provider may recognize this name.
+            CurveParameters curve = lookupCurve(name, provider);
+            if (curve != null) {
+                return curve;
             }
         }
         return null;
+    }
+
+    private static CurveParameters lookupCurve(String name, Provider provider) {
+        try {
+            return provider.getService("AlgorithmParameters", "EC") == null
+                ? null : new CurveParameters(name, provider);
+        } catch (GeneralSecurityException | RuntimeException | LinkageError e) {
+            // Another provider may recognize this name.
+            return null;
+        }
     }
 
     static Parsed parse(String value) {
         return parse(value, read(NAMED_CURVES));
     }
 
+    private static String[] entries(String value) {
+        if (value == null) {
+            return new String[0];
+        }
+        value = value.trim();
+        if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+            value = value.substring(1, value.length() - 1);
+        }
+        return value.split(",");
+    }
+
     static Parsed parse(String value, String namedCurves) {
         Builder builder = new Builder();
-        if (value == null) {
-            return builder.build();
-        }
-        for (String part : value.split(",")) {
+        for (String part : entries(value)) {
             String entry = part.trim();
             if (("include " + NAMED_CURVES).equalsIgnoreCase(entry)) {
                 includeNamedCurves(namedCurves, builder);
@@ -347,10 +414,7 @@ final class DisabledAlgorithms {
     }
 
     private static void includeNamedCurves(String value, Builder builder) {
-        if (value == null) {
-            return;
-        }
-        for (String part : value.split(",")) {
+        for (String part : entries(value)) {
             String name = part.trim();
             if ("include".equalsIgnoreCase(name.split("\\s+", 2)[0])) {
                 throw new IllegalArgumentException("Nested include in " + NAMED_CURVES);
@@ -367,7 +431,7 @@ final class DisabledAlgorithms {
             builder.name(entry);
             return;
         }
-        String algorithm = parts[0].toUpperCase(Locale.ROOT);
+        String algorithm = policyName(parts[0]);
         String[] conditions = parts[1].split("&", -1);
         CertificateRule rule = new CertificateRule();
         boolean checkKey = true;
@@ -770,7 +834,7 @@ final class DisabledAlgorithms {
             if (algorithm.isEmpty()) {
                 return;
             }
-            String upper = algorithm.toUpperCase(Locale.ROOT);
+            String upper = policyName(algorithm);
             if (upper.indexOf('*') >= 0) {
                 if (!upper.startsWith("TLS_")) {
                     // A pattern is for cipher suite names only; anything else is a
@@ -782,7 +846,6 @@ final class DisabledAlgorithms {
                 return;
             }
             names.add(upper);
-            // SunEC on Java 8 and 11 needs the original spelling for parameter lookup.
             ECParameterSpec curve = curveParameters(algorithm);
             if (curve != null) {
                 curves.add(curve);

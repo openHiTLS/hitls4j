@@ -1895,7 +1895,7 @@ public class HiTlsEngineTest extends BaseTest {
         DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
         try {
             DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(
-                "TLSv1.2, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, TLS_RSA_*, X25519, RSA keySize < 2048"));
+                "TLSv1.2, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, TLS_ECDHE_RSA_*, X25519, RSA keySize < 2048"));
 
             SSLContext clientCtx = clientContext(TestPki.client(TestPki.EC));
             SSLContext serverCtx = serverContext(TestPki.server(TestPki.EC));
@@ -1904,24 +1904,17 @@ public class HiTlsEngineTest extends BaseTest {
             // The disabled protocol leaves the enabled list.
             assertFalse(Arrays.asList(engine.getEnabledProtocols()).contains(TLS12));
 
+            String[] configured = {"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"};
+            assertFalse(Arrays.asList(engine.getEnabledCipherSuites()).contains(configured[2]));
             SSLParameters parameters = engine.getSSLParameters();
-            parameters.setCipherSuites(new String[] {"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
-                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_RSA_WITH_AES_128_GCM_SHA256"});
-            String[] before = engine.getEnabledCipherSuites();
-            assertThrows(IllegalArgumentException.class, () -> engine.setSSLParameters(parameters));
-            assertThrows(IllegalArgumentException.class, () -> engine.setEnabledCipherSuites(
-                new String[] {"TLS_RSA_WITH_AES_128_GCM_SHA256"}));
-            assertArrayEquals(before, engine.getEnabledCipherSuites());
-            parameters.setCipherSuites(new String[] {"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"});
+            parameters.setCipherSuites(configured);
             PlatformApi.setNamedGroups(parameters, new String[] {"x25519", "secp256r1"});
             engine.setSSLParameters(parameters);
-
-            List<String> suites = Arrays.asList(engine.getEnabledCipherSuites());
-            assertFalse("the disabled suite is not enabled",
-                suites.contains("TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"));
-            assertFalse("the wildcard rules the RSA key transport suite out",
-                suites.contains("TLS_RSA_WITH_AES_128_GCM_SHA256"));
-            assertTrue("an enabled suite is kept", suites.contains("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"));
+            assertArrayEquals(configured, engine.getEnabledCipherSuites());
+            assertThrows(IllegalArgumentException.class, () -> engine.setEnabledCipherSuites(
+                new String[] {configured[2], "TLS_UNKNOWN"}));
+            assertArrayEquals(configured, engine.getEnabledCipherSuites());
 
             // The named group API of SSLParameters came with Java 20; on an earlier runtime it is
             // absent (setNamedGroups above was a no-op too) and the group filtering is then
@@ -1936,8 +1929,9 @@ public class HiTlsEngineTest extends BaseTest {
             // pattern), while a disabled protocol or named group stays listed as something the
             // provider can do.
             List<String> supportedSuites = Arrays.asList(engine.getSupportedCipherSuites());
-            assertFalse(supportedSuites.contains("TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"));
-            assertFalse(supportedSuites.contains("TLS_RSA_WITH_AES_128_GCM_SHA256"));
+            assertFalse(supportedSuites.contains(configured[0]));
+            assertTrue(supportedSuites.contains(configured[1]));
+            assertFalse(supportedSuites.contains(configured[2]));
             assertTrue(Arrays.asList(engine.getSupportedProtocols()).contains(TLS12));
             String[] supportedGroups = PlatformApi.getNamedGroups(clientCtx.getSupportedSSLParameters());
             if (supportedGroups != null) {
@@ -1948,6 +1942,34 @@ public class HiTlsEngineTest extends BaseTest {
             EnginePair pair = EnginePair.tls(clientCtx, serverCtx);
             pair.handshake();
             assertEquals(TLS13, pair.client.getSession().getProtocol());
+        } finally {
+            DisabledAlgorithms.parsedForTest(saved);
+        }
+    }
+
+    @Test
+    public void disabledSuitesCanBeConfiguredButAreNeverNegotiated() throws Exception {
+        DisabledAlgorithms.Parsed saved = DisabledAlgorithms.currentParsed();
+        try {
+            DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(
+                "TLS_ECDHE_RSA_*, TLS_AES_256_GCM_SHA384, AES_256_GCM"));
+            for (String protocol : new String[] {TLS12, TLS13}) {
+                String prefix = protocol.equals(TLS12) ? "TLS_ECDHE_ECDSA_WITH_" : "TLS_";
+                String[] suites = {prefix + "AES_256_GCM_SHA384", prefix + "AES_128_GCM_SHA256"};
+                EnginePair pair = pair(protocol);
+                pair.client.setEnabledCipherSuites(suites);
+                pair.server.setSSLParameters(new SSLParameters(suites));
+                assertArrayEquals(suites, pair.client.getSSLParameters().getCipherSuites());
+                assertArrayEquals(suites, pair.server.getEnabledCipherSuites());
+                pair.handshake();
+                assertEquals(suites[1], pair.client.getSession().getCipherSuite());
+            }
+            EnginePair disabled = pair(null);
+            for (SSLEngine engine : new SSLEngine[] {disabled.client, disabled.server}) {
+                engine.setEnabledCipherSuites(new String[] {"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                    "TLS_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"});
+                assertThrows(SSLHandshakeException.class, engine::beginHandshake);
+            }
         } finally {
             DisabledAlgorithms.parsedForTest(saved);
         }
@@ -2529,6 +2551,23 @@ public class HiTlsEngineTest extends BaseTest {
         java.lang.reflect.Field field = HiTlsEngine.class.getDeclaredField("conn");
         field.setAccessible(true);
         return field.getLong(engine);
+    }
+
+    @Test
+    public void errorBeforeConnectionSetupClosesEngine() throws Exception {
+        SSLEngine engine = clientContext().createSSLEngine();
+        engine.setUseClientMode(true);
+        AssertionError failure = new AssertionError("setup failed");
+        restrict(engine, new RejectAlgorithms() {
+            @Override
+            public boolean permits(Set<CryptoPrimitive> primitives, String algorithm, AlgorithmParameters parameters) {
+                throw failure;
+            }
+        });
+        assertSame(failure, assertThrows(AssertionError.class, engine::beginHandshake));
+        assertEquals(0, nativeConnection(engine));
+        assertEquals(HandshakeStatus.NOT_HANDSHAKING, engine.getHandshakeStatus());
+        assertTrue(engine.isInboundDone() && engine.isOutboundDone());
     }
 
     @Test

@@ -35,6 +35,7 @@ final class HelloTrace {
         boolean retry;
         /** Whether the message carries the supported_versions extension, as (D)TLS 1.3 does. */
         boolean version13;
+        final List<Integer> cipherSuites = new ArrayList<>();
         /** The supported_groups extension of a ClientHello, by name. */
         final List<String> supportedGroups = new ArrayList<>();
         /** The groups of the key_share extension, by name. */
@@ -297,7 +298,10 @@ final class HelloTrace {
             if (datagram) {
                 at += 1 + (body[at] & 0xff);
             }
-            at += 2 + u16(body, at);
+            int end = at + 2 + u16(body, at);
+            for (at += 2; at < end; at += 2) {
+                hello.cipherSuites.add(u16(body, at));
+            }
             at += 1 + (body[at] & 0xff);
         }
         if (at + 2 > body.length) {

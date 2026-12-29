@@ -17,10 +17,7 @@ package org.openhitls.crypto.jsse;
 
 import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmConstraints;
-import java.security.AlgorithmParameters;
 import java.security.CryptoPrimitive;
-import java.security.GeneralSecurityException;
-import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -59,41 +56,43 @@ final class HiTlsNamedGroup {
     private static final List<HiTlsNamedGroup> SUPPORTED;
     private static final Map<String, HiTlsNamedGroup> BY_NAME;
     private static final Set<CryptoPrimitive> AGREEMENT = Collections.singleton(CryptoPrimitive.KEY_AGREEMENT);
+    private static final Set<CryptoPrimitive> ENCAPSULATION = Collections.singleton(CryptoPrimitive.KEY_ENCAPSULATION);
 
     /** Standard name. */
     final String name;
     /** Name in the group lists of openHiTLS. */
     private final String nativeName;
     private final int kind;
+    private final String curve;
+    private final String kem;
+    private final int bits;
     /** The protocol versions openHiTLS uses the group with. */
     private final int versions;
     private final boolean enabledByDefault;
 
     static {
         // The defaults come first, in the order of the default list of openHiTLS.
-        Object[][] table = {
-            {"X25519MLKEM768", "X25519MLKEM768", HYBRID, ONLY_13, true},
-            {"x25519", "x25519", ELLIPTIC, ALL, true},
-            {"secp256r1", "secp256r1", ELLIPTIC, ALL, true},
-            {"secp384r1", "secp384r1", ELLIPTIC, ALL, true},
-            {"secp521r1", "secp521r1", ELLIPTIC, ALL, true},
-            {"curveSM2", "curveSm2", ELLIPTIC, TLS13, true},
-            {"ffdhe2048", "ffdhe2048", FINITE_FIELD, ONLY_13, true},
-            {"ffdhe3072", "ffdhe3072", FINITE_FIELD, ONLY_13, true},
-            {"ffdhe4096", "ffdhe4096", FINITE_FIELD, ONLY_13, true},
-            {"ffdhe6144", "ffdhe6144", FINITE_FIELD, ONLY_13, true},
-            {"ffdhe8192", "ffdhe8192", FINITE_FIELD, ONLY_13, true},
-            {"SecP256r1MLKEM768", "SecP256r1MLKEM768", HYBRID, ONLY_13, false},
-            {"SecP384r1MLKEM1024", "SecP384r1MLKEM1024", HYBRID, ONLY_13, false},
-            {"brainpoolP256r1", "brainpoolP256r1", ELLIPTIC, ONLY_12, false},
-            {"brainpoolP384r1", "brainpoolP384r1", ELLIPTIC, ONLY_12, false},
-            {"brainpoolP512r1", "brainpoolP512r1", ELLIPTIC, ONLY_12, false},
+        HiTlsNamedGroup[] table = {
+            new HiTlsNamedGroup("X25519MLKEM768", HYBRID, 255, ONLY_13, true),
+            new HiTlsNamedGroup("x25519", ELLIPTIC, 255, ALL, true),
+            new HiTlsNamedGroup("secp256r1", ELLIPTIC, 256, ALL, true),
+            new HiTlsNamedGroup("secp384r1", ELLIPTIC, 384, ALL, true),
+            new HiTlsNamedGroup("secp521r1", ELLIPTIC, 521, ALL, true),
+            new HiTlsNamedGroup("curveSM2", ELLIPTIC, 256, TLS13, true),
+            new HiTlsNamedGroup("ffdhe2048", FINITE_FIELD, 2048, ONLY_13, true),
+            new HiTlsNamedGroup("ffdhe3072", FINITE_FIELD, 3072, ONLY_13, true),
+            new HiTlsNamedGroup("ffdhe4096", FINITE_FIELD, 4096, ONLY_13, true),
+            new HiTlsNamedGroup("ffdhe6144", FINITE_FIELD, 6144, ONLY_13, true),
+            new HiTlsNamedGroup("ffdhe8192", FINITE_FIELD, 8192, ONLY_13, true),
+            new HiTlsNamedGroup("SecP256r1MLKEM768", HYBRID, 256, ONLY_13, false),
+            new HiTlsNamedGroup("SecP384r1MLKEM1024", HYBRID, 384, ONLY_13, false),
+            new HiTlsNamedGroup("brainpoolP256r1", ELLIPTIC, 256, ONLY_12, false),
+            new HiTlsNamedGroup("brainpoolP384r1", ELLIPTIC, 384, ONLY_12, false),
+            new HiTlsNamedGroup("brainpoolP512r1", ELLIPTIC, 512, ONLY_12, false),
         };
         List<HiTlsNamedGroup> supported = new ArrayList<>();
         Map<String, HiTlsNamedGroup> byName = new HashMap<>();
-        for (Object[] row : table) {
-            HiTlsNamedGroup group = new HiTlsNamedGroup((String) row[0], (String) row[1], (Integer) row[2],
-                (Integer) row[3], (Boolean) row[4]);
+        for (HiTlsNamedGroup group : table) {
             if (!TlsNative.namedGroupAvailable(group.nativeName.getBytes(StandardCharsets.US_ASCII))) {
                 continue;
             }
@@ -104,10 +103,19 @@ final class HiTlsNamedGroup {
         BY_NAME = Collections.unmodifiableMap(byName);
     }
 
-    private HiTlsNamedGroup(String name, String nativeName, int kind, int versions, boolean enabledByDefault) {
+    private HiTlsNamedGroup(String name, int kind, int bits, int versions, boolean enabledByDefault) {
         this.name = name;
-        this.nativeName = nativeName;
+        this.nativeName = "curveSM2".equals(name) ? "curveSm2" : name;
         this.kind = kind;
+        this.bits = bits;
+        if (kind == HYBRID) {
+            int split = name.indexOf("MLKEM");
+            curve = key(name.substring(0, split));
+            kem = "ML-KEM-" + name.substring(split + "MLKEM".length());
+        } else {
+            curve = kind == ELLIPTIC ? name : null;
+            kem = null;
+        }
         this.versions = versions;
         this.enabledByDefault = enabledByDefault;
     }
@@ -160,9 +168,10 @@ final class HiTlsNamedGroup {
                 return select(property.split(","), dtls);
             }
         }
+        DisabledAlgorithms.Parsed policy = DisabledAlgorithms.currentParsed();
         List<String> names = new ArrayList<>();
         for (HiTlsNamedGroup group : SUPPORTED) {
-            if (group.enabledByDefault && group.fits(dtls)) {
+            if (group.enabledByDefault && group.fits(dtls) && group.permittedBy(policy)) {
                 names.add(group.name);
             }
         }
@@ -175,25 +184,27 @@ final class HiTlsNamedGroup {
      * are left out, as JSSE asks of a provider.
      */
     static String[] select(String[] names, boolean dtls) {
-        List<HiTlsNamedGroup> groups = resolve(names, dtls);
-        String[] selected = new String[groups.size()];
-        for (int i = 0; i < selected.length; i++) {
-            selected[i] = groups.get(i).name;
-        }
-        return selected;
+        return permitted(names, dtls, null);
     }
 
     static String[] permitted(String[] names, boolean dtls, AlgorithmConstraints constraints) {
-        if (constraints == null) {
-            return names;
-        }
+        DisabledAlgorithms.Parsed policy = DisabledAlgorithms.currentParsed();
         List<String> allowed = new ArrayList<>();
         for (HiTlsNamedGroup group : resolve(names, dtls)) {
-            if (group.permittedBy(constraints)) {
+            if (group.permittedBy(policy) && (constraints == null || group.permittedBy(constraints))) {
                 allowed.add(group.name);
             }
         }
         return allowed.toArray(new String[0]);
+    }
+
+    private boolean permittedBy(DisabledAlgorithms.Parsed policy) {
+        if (policy.disables(name) || (kind == HYBRID
+                && (policy.disables(curve) || policy.disables("ML-KEM") || policy.disables(kem)))) {
+            return false;
+        }
+        String family = kind == FINITE_FIELD ? "DiffieHellman" : ("x25519".equals(curve) ? "XDH" : "EC");
+        return !policy.disables(family) && policy.permitsKey(family, bits);
     }
 
     private boolean permittedBy(AlgorithmConstraints constraints) {
@@ -201,15 +212,10 @@ final class HiTlsNamedGroup {
             return constraints.permits(AGREEMENT, name, null)
                 && constraints.permits(AGREEMENT, "DiffieHellman", null);
         }
-        String curve = name;
-        if (kind == HYBRID) {
-            int kem = name.indexOf("MLKEM");
-            curve = key(name.substring(0, kem));
-            if (!constraints.permits(AGREEMENT, name, null)
-                    || !constraints.permits(Collections.singleton(CryptoPrimitive.KEY_ENCAPSULATION),
-                        "ML-KEM-" + name.substring(kem + "MLKEM".length()), null)) {
-                return false;
-            }
+        if (kind == HYBRID && (!constraints.permits(AGREEMENT, name, null)
+                || !constraints.permits(ENCAPSULATION, "ML-KEM", null)
+                || !constraints.permits(ENCAPSULATION, kem, null))) {
+            return false;
         }
         return permitsCurve(constraints, curve);
     }
@@ -222,15 +228,7 @@ final class HiTlsNamedGroup {
         if ("x25519".equals(curve)) {
             return constraints.permits(AGREEMENT, "XDH", null);
         }
-        AlgorithmParameters parameters;
-        try {
-            parameters = AlgorithmParameters.getInstance("EC");
-            parameters.init(new ECGenParameterSpec(curve));
-        } catch (GeneralSecurityException e) {
-            // Some curves are available only in openHiTLS.
-            parameters = null;
-        }
-        return constraints.permits(AGREEMENT, "EC", parameters);
+        return constraints.permits(AGREEMENT, "EC", DisabledAlgorithms.ecParameters(curve));
     }
 
     private static List<HiTlsNamedGroup> resolve(String[] names, boolean dtls) {

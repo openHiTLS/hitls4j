@@ -249,7 +249,7 @@ final class HiTlsSocket extends SSLSocket {
             } catch (SocketTimeoutException e) {
                 // A read timeout leaves the handshake resumable. runHandshake aborts timed-out writes.
                 throw e;
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException | RuntimeException | Error e) {
                 abort(e);
                 throw e;
             } finally {
@@ -289,8 +289,10 @@ final class HiTlsSocket extends SSLSocket {
                     throw new SSLHandshakeException("Remote host terminated the handshake");
                 }
                 if (result.getStatus() == Status.CLOSED && !engine.isHandshakeFinished()) {
-                    flushQuietly();
-                    throw new SSLHandshakeException("Connection closed by the peer during the handshake");
+                    SSLHandshakeException failure =
+                        new SSLHandshakeException("Connection closed by the peer during the handshake");
+                    flushResponse(failure);
+                    throw failure;
                 }
             } else {
                 break;
@@ -315,7 +317,7 @@ final class HiTlsSocket extends SSLSocket {
                 completed = true;
             } catch (SSLException e) {
                 // Give the peer the alert that explains the failure.
-                flushQuietly();
+                flushResponse(e);
                 throw e;
             } finally {
                 if (!completed) {
@@ -392,26 +394,44 @@ final class HiTlsSocket extends SSLSocket {
         }
     }
 
-    private void flushQuietly() {
+    /** Best-effort reply. Preserve the failure that triggered an alert, if any. */
+    private void flushResponse(SSLException failure) {
         try {
             if (socketOut != null) {
                 flushEngine();
             }
-        } catch (IOException | RuntimeException e) {
-            // best effort
+        } catch (IOException | RuntimeException | Error e) {
+            if (failure != null) {
+                preserveFailure(failure, e);
+            } else if (e instanceof Error) {
+                throw (Error) e;
+            }
         }
     }
 
-    /** Tears the connection down after a failure. */
     private void abort(Throwable failure) {
         engine.abortSocketHandshake(failure);
         try {
             close();
-        } catch (IOException | RuntimeException cleanup) {
-            if (failure != cleanup) {
-                failure.addSuppressed(cleanup);
-            }
+        } catch (IOException | RuntimeException | Error cleanup) {
+            preserveFailure(failure, cleanup);
         }
+    }
+
+    /** Keep the first failure unless only the second is fatal. */
+    private static void preserveFailure(Throwable failure, Throwable secondary) {
+        if (isFatal(secondary) && !isFatal(failure)) {
+            secondary.addSuppressed(failure);
+            throw (Error) secondary;
+        }
+        if (failure != secondary) {
+            failure.addSuppressed(secondary);
+        }
+    }
+
+    @SuppressWarnings("removal")
+    private static boolean isFatal(Throwable failure) {
+        return failure instanceof ThreadDeath || failure instanceof VirtualMachineError;
     }
 
     // ---- application data --------------------------------------------------------------------
@@ -488,7 +508,7 @@ final class HiTlsSocket extends SSLSocket {
                     }
                     if (result.getHandshakeStatus() == HandshakeStatus.NEED_WRAP) {
                         // The stack answers something on its own, e.g. close_notify or KeyUpdate.
-                        flushQuietly();
+                        flushResponse(null);
                     }
                     if (result.getStatus() == Status.CLOSED && !appIn.hasRemaining()) {
                         inputEnded = true;
