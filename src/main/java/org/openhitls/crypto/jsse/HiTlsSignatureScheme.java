@@ -25,6 +25,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -165,9 +166,14 @@ final class HiTlsSignatureScheme {
             return certificates.clone();
         }
 
+        /** Whether SM3withSM2 can be used, which is the only signature algorithm of TLCP. */
+        boolean permitsSm2() {
+            return handshake == null || Arrays.asList(handshake).contains("sm2_sm3");
+        }
+
         void checkChain(X509Certificate[] chain, X509Certificate[] anchors) throws CertificateException {
             for (int i = DisabledAlgorithms.lastUntrusted(chain, anchors); i >= 0; i--) {
-                String signature = chain[i].getSigAlgName();
+                String signature = DisabledAlgorithms.signatureName(chain[i]);
                 if (!supports(signature)) {
                     throw new CertificateException("No permitted signature scheme for certificate: " + signature);
                 }

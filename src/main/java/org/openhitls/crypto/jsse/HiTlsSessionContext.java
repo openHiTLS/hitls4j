@@ -78,7 +78,7 @@ final class HiTlsSessionContext implements SSLSessionContext {
         }
     }
 
-    private final boolean dtls;
+    private final HiTlsFamily family;
     private final boolean server;
     /** The monitor of every method and of the cleanup of a lost context; never of this. */
     private final Object lock = new Object();
@@ -98,8 +98,8 @@ final class HiTlsSessionContext implements SSLSessionContext {
     private int cacheSize = DEFAULT_CACHE_SIZE;
     private int timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
 
-    HiTlsSessionContext(boolean dtls, boolean server) {
-        this.dtls = dtls;
+    HiTlsSessionContext(HiTlsFamily family, boolean server) {
+        this.family = family;
         this.server = server;
     }
 
@@ -108,7 +108,7 @@ final class HiTlsSessionContext implements SSLSessionContext {
         NativeCleanup.prepareWorker();
         synchronized (lock) {
             if (config == 0) {
-                long created = TlsNative.configNew(dtls, server);
+                long created = TlsNative.configNew(family.datagram, family.tlcp, server);
                 try {
                     if (server) {
                         applyTimeout(created, timeoutSeconds);

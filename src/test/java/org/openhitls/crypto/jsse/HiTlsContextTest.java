@@ -1006,7 +1006,7 @@ public class HiTlsContextTest extends BaseTest {
 
     @Test
     public void timeoutChangeScansPastAFreshEntry() throws Exception {
-        HiTlsSessionContext cache = new HiTlsSessionContext(false, false);
+        HiTlsSessionContext cache = new HiTlsSessionContext(HiTlsFamily.TLS, false);
         HiTlsSession old = new HiTlsSession(cache, "localhost", 443, false);
         Thread.sleep(1100);
         HiTlsSession fresh = new HiTlsSession(cache, "localhost", 444, false);

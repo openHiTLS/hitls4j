@@ -46,58 +46,73 @@ import javax.net.ssl.X509TrustManager;
 /**
  * {@code SSLContext} implementations backed by the openHiTLS protocol stack.
  *
- * <p>The TLS contexts provide engines and sockets, the DTLS contexts engines only. The
- * {@code SecureRandom} given to {@code init} is not used: openHiTLS draws from its own DRBG.</p>
+ * <p>The TLS and TLCP contexts provide engines and sockets, the DTLS and DTLCP contexts engines
+ * only. The {@code SecureRandom} given to {@code init} is not used: openHiTLS draws from its own
+ * DRBG.</p>
  */
 public abstract class HiTlsContextSpi extends SSLContextSpi {
-    private final boolean dtls;
+    private final HiTlsFamily family;
     private final String[] defaultProtocols;
     private volatile HiTlsContextData data;
 
-    HiTlsContextSpi(boolean dtls, String[] defaultProtocols) {
-        this.dtls = dtls;
+    HiTlsContextSpi(HiTlsFamily family, String[] defaultProtocols) {
+        this.family = family;
         this.defaultProtocols = defaultProtocols;
     }
 
     /** "TLS": TLS 1.3 and TLS 1.2 enabled. */
     public static final class TLS extends HiTlsContextSpi {
         public TLS() {
-            super(false, new String[] {HiTlsProtocol.TLS13, HiTlsProtocol.TLS12});
+            super(HiTlsFamily.TLS, new String[] {HiTlsProtocol.TLS13, HiTlsProtocol.TLS12});
         }
     }
 
     /** "TLSv1.3": TLS 1.3 and TLS 1.2 enabled. */
     public static final class TLSv13 extends HiTlsContextSpi {
         public TLSv13() {
-            super(false, new String[] {HiTlsProtocol.TLS13, HiTlsProtocol.TLS12});
+            super(HiTlsFamily.TLS, new String[] {HiTlsProtocol.TLS13, HiTlsProtocol.TLS12});
         }
     }
 
     /** "TLSv1.2": only TLS 1.2 enabled; TLS 1.3 can be switched on through the enabled protocols. */
     public static final class TLSv12 extends HiTlsContextSpi {
         public TLSv12() {
-            super(false, new String[] {HiTlsProtocol.TLS12});
+            super(HiTlsFamily.TLS, new String[] {HiTlsProtocol.TLS12});
         }
     }
 
     /** "DTLS": DTLS 1.3 and DTLS 1.2 enabled. */
     public static final class DTLS extends HiTlsContextSpi {
         public DTLS() {
-            super(true, new String[] {HiTlsProtocol.DTLS13, HiTlsProtocol.DTLS12});
+            super(HiTlsFamily.DTLS, new String[] {HiTlsProtocol.DTLS13, HiTlsProtocol.DTLS12});
         }
     }
 
     /** "DTLSv1.3": DTLS 1.3 and DTLS 1.2 enabled. */
     public static final class DTLSv13 extends HiTlsContextSpi {
         public DTLSv13() {
-            super(true, new String[] {HiTlsProtocol.DTLS13, HiTlsProtocol.DTLS12});
+            super(HiTlsFamily.DTLS, new String[] {HiTlsProtocol.DTLS13, HiTlsProtocol.DTLS12});
         }
     }
 
     /** "DTLSv1.2": only DTLS 1.2 enabled; DTLS 1.3 can be switched on through the enabled protocols. */
     public static final class DTLSv12 extends HiTlsContextSpi {
         public DTLSv12() {
-            super(true, new String[] {HiTlsProtocol.DTLS12});
+            super(HiTlsFamily.DTLS, new String[] {HiTlsProtocol.DTLS12});
+        }
+    }
+
+    /** "TLCP" and "TLCPv1.1": TLCP 1.1, the only version there is. */
+    public static final class TLCP extends HiTlsContextSpi {
+        public TLCP() {
+            super(HiTlsFamily.TLCP, new String[] {HiTlsProtocol.TLCP11});
+        }
+    }
+
+    /** "DTLCP" and "DTLCPv1.1": DTLCP 1.1, the only version there is. */
+    public static final class DTLCP extends HiTlsContextSpi {
+        public DTLCP() {
+            super(HiTlsFamily.DTLCP, new String[] {HiTlsProtocol.DTLCP11});
         }
     }
 
@@ -108,7 +123,7 @@ public abstract class HiTlsContextSpi extends SSLContextSpi {
      */
     public static final class Default extends HiTlsContextSpi {
         public Default() throws GeneralSecurityException, IOException {
-            super(false, new String[] {HiTlsProtocol.TLS13, HiTlsProtocol.TLS12});
+            super(HiTlsFamily.TLS, new String[] {HiTlsProtocol.TLS13, HiTlsProtocol.TLS12});
             super.engineInit(defaultKeyManagers(), null, null);
         }
 
@@ -187,7 +202,7 @@ public abstract class HiTlsContextSpi extends SSLContextSpi {
         }
 
         // Engines and sockets created before a repeated init keep the state they were created with.
-        data = new HiTlsContextData(dtls, defaultProtocols, keyManager, trustManager);
+        data = new HiTlsContextData(family, defaultProtocols, keyManager, trustManager);
     }
 
     private HiTlsContextData data() {
@@ -198,19 +213,21 @@ public abstract class HiTlsContextSpi extends SSLContextSpi {
         return current;
     }
 
+    private void requireStream() {
+        if (family.datagram) {
+            throw new UnsupportedOperationException(family + " is available through SSLEngine only");
+        }
+    }
+
     @Override
     protected SSLSocketFactory engineGetSocketFactory() {
-        if (dtls) {
-            throw new UnsupportedOperationException("DTLS is available through SSLEngine only");
-        }
+        requireStream();
         return new HiTlsSocketFactory(data());
     }
 
     @Override
     protected SSLServerSocketFactory engineGetServerSocketFactory() {
-        if (dtls) {
-            throw new UnsupportedOperationException("DTLS is available through SSLEngine only");
-        }
+        requireStream();
         return new HiTlsServerSocketFactory(data());
     }
 

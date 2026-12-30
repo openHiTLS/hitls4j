@@ -4,7 +4,7 @@
 
 HiTLS4J 是一个 Java 密码学扩展（JCE）提供者，封装了原生 openHiTLS 密码学库。它提供了 JCE API 的完整实现，使 Java 应用能够通过标准 Java 安全接口使用 openHiTLS 提供的密码学算法。
 
-该提供者还在 openHiTLS 协议栈之上实现了 JSSE（`SSLContext`），因此可以通过标准 `javax.net.ssl` API 使用 TLS 1.3、TLS 1.2、DTLS 1.3 和 DTLS 1.2。
+该提供者还在 openHiTLS 协议栈之上实现了 JSSE（`SSLContext`），因此可以通过标准 `javax.net.ssl` API 使用 TLS 1.3、TLS 1.2、DTLS 1.3、DTLS 1.2、TLCP 1.1 和 DTLCP 1.1。
 
 ## 概述
 
@@ -54,10 +54,10 @@ HiTLS4J 提供以下密码学功能：
 - **EC/ECDSA/SM2**：针对各种曲线的密钥对生成（secp256r1、secp384r1、secp521r1、sm2p256v1）
 - **对称密钥**：AES 和 SM4 的密钥生成
 
-### TLS 和 DTLS（JSSE）
+### TLS、DTLS、TLCP 和 DTLCP（JSSE）
 
-- **协议**：TLS 1.3、TLS 1.2、DTLS 1.3 和 DTLS 1.2，由 openHiTLS 协议栈运行
-- **API**：`SSLContext`、`SSLEngine`、`SSLSocket`、`SSLServerSocket` 以及套接字工厂；DTLS 通过 `SSLEngine` 使用
+- **协议**：TLS 1.3、TLS 1.2、DTLS 1.3、DTLS 1.2、TLCP 1.1（GB/T 38636-2020）和 DTLCP 1.1（GM/T 0128-2023），由 openHiTLS 协议栈运行
+- **API**：`SSLContext`、`SSLEngine`、`SSLSocket`、`SSLServerSocket` 以及套接字工厂；DTLS 和 DTLCP 通过 `SSLEngine` 使用
 - **认证**：通过标准 `X509KeyManager` 和 `X509TrustManager` 接口进行服务器和客户端认证，支持端点标识（`HTTPS`、`LDAPS`）
 - **扩展**：SNI（包括 `SNIMatcher`）、ALPN、会话恢复
 - **密钥交换组**：混合后量子组（默认 X25519MLKEM768，另有 SecP256r1MLKEM768、SecP384r1MLKEM1024）、椭圆曲线和有限域组，可通过 `SSLParameters.setNamedGroups` 或 `jdk.tls.namedGroups` 选择
@@ -564,6 +564,78 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
 - 启用重传时，如果对端再次发送 Finished 请求重发 DTLS 1.2 握手的最后一组消息，即使本端握手已结束，`unwrap` 也会报告 `NEED_WRAP`。此时调用 `wrap` 并发送其产生的数据报。
 - DTLS 服务器会将其 HelloVerifyRequest cookie 绑定到提供给它的对端地址。请使用 `createSSLEngine(peerHost, peerPort)` 创建服务器引擎，以便 cookie 携带该地址；未提供对端地址创建的引擎会产生不含地址信息的 cookie。
 
+### 使用 TLCP 和 DTLCP（JSSE）
+
+`TLCP` 上下文运行传输层密码协议（GB/T 38636-2020），`DTLCP` 上下文运行其数据报版本（GM/T 0128-2023），
+算法为 SM2、SM3 和 SM4。`TLCP` 与 `TLS` 一样提供引擎和套接字。`DTLCP` 与 `DTLS` 一样通过 `SSLEngine`
+使用，上文关于数据报、重传和 cookie 的说明同样适用。连接不会在 TLS 和 TLCP 之间协商，同时提供两者的服务器需要
+两个上下文和两个端口。
+
+```java
+// 注册到 JDK 提供者之前，JDK 自带的提供者无法读取 SM2 证书。
+Security.insertProviderAt(new HiTls4jProvider(), 1);
+
+// 两个密钥放入同一个密钥库，这里取自 sign.p12 和 enc.p12。
+KeyStore keyStore = KeyStore.getInstance("PKCS12");
+keyStore.load(null, null);
+for (String alias : new String[] {"sign", "enc"}) {
+    KeyStore source = KeyStore.getInstance("PKCS12");
+    try (InputStream in = new FileInputStream(alias + ".p12")) {
+        source.load(in, password);
+    }
+    keyStore.setKeyEntry(alias, source.getKey(alias, password), password, source.getCertificateChain(alias));
+}
+KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+kmf.init(keyStore, password);
+
+SSLContext context = SSLContext.getInstance("TLCP", HiTls4jProvider.PROVIDER_NAME);
+context.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+```
+
+该上下文的套接字和引擎用法与 TLS 和 DTLS 相同。
+
+| 密码套件 | GB/T 38636 中的名称 | 值 | 默认启用 |
+|----------|---------------------|----|----------|
+| `TLS_ECC_SM4_GCM_SM3` | ECC_SM4_GCM_SM3 | 0xE053 | 是 |
+| `TLS_ECC_SM4_CBC_SM3` | ECC_SM4_CBC_SM3 | 0xE013 | 是 |
+| `TLS_ECDHE_SM4_GCM_SM3` | ECDHE_SM4_GCM_SM3 | 0xE051 | 否 |
+| `TLS_ECDHE_SM4_CBC_SM3` | ECDHE_SM4_CBC_SM3 | 0xE011 | 否 |
+
+- ECC 套件用服务器的加密公钥加密预主密钥，不具备前向安全性。
+- ECDHE 套件使用双方的加密证书协商密钥，因此总会认证客户端，与 `setNeedClientAuth` 的设置无关。客户端缺少任一证书时握手失败。
+  仅在所有客户端都有两张证书时启用。
+
+证书：
+
+- 服务器需要两张 SM2 证书，密钥不能相同：签名证书的密钥用法为 `digitalSignature` 或 `nonRepudiation`，
+  加密证书的密钥用法为 `keyEncipherment`、`dataEncipherment` 或 `keyAgreement`。提供者按密钥用法扩展区分两张证书，
+  该扩展不能缺少。别名没有要求。
+- 客户端使用 ECDHE 套件时同样需要两张证书。使用 ECC 套件时，签名证书即可用于客户端认证。
+- 提供者先请密钥管理器为 `EC` 密钥类型选择别名，再通过 `getServerAliases` 或 `getClientAliases` 找到另一张证书。
+  存在多对证书时，依次优先选择有效期内的证书、签发者或主题相同的证书、密钥管理器选择的别名。
+  密钥管理器未选择别名表示不提供证书。
+- 该提供者在安全提供者列表中必须排在 `SunEC` 之前，否则加载密钥库或握手时会报
+  `Unknown named curve: 1.2.156.10197.1.301`。按此顺序注册后，JDK 读取的 EC 证书仅限该提供者支持的曲线，
+  即 secp256r1、secp384r1、secp521r1 和 sm2p256v1。
+- `openssl` 命令签发 SM2 证书时默认使用空的签名者标识。该提供者按 GM/T 0009 的默认标识验签，
+  握手会因 `Signature does not match` 失败。签发证书时需指定标识：
+
+  ```bash
+  openssl x509 -req -in sign.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sm3 \
+    -sigopt distid:1234567812345678 -extfile sign.ext -out sign.crt
+  ```
+
+信任：
+
+- 客户端将服务器的两张证书都交给信任管理器。签名证书按通常方式检查，包括端点标识。
+  加密证书通过两个参数的 `checkServerTrusted` 检查，不校验主机名。
+- 服务器将客户端的签名证书交给信任管理器。JDK 的信任管理器会拒绝不能用于签名的客户端证书，
+  因此当套件使用加密证书时，由提供者自行检查：证书须在有效期内，符合算法限制，并且与签名证书由同一 CA 密钥签发，或本身就是信任锚。
+  该检查不包含吊销状态。其他情况由信任管理器决定。
+- `SSLSession.getPeerCertificates()` 依次返回签名证书、加密证书和 CA 证书。
+  如果套件未使用客户端的加密证书，该证书未经检查，服务器端不会返回它。
+- 不支持 TLS 1.3 的 JDK 8 更新版本（见于 8u152）无法使用。其信任管理器不识别协议名称，在 TLS 1.3 和 DTLS 中也是如此。
+
 ### 密钥交换组（JSSE）
 
 连接的组可通过 `SSLParameters.setNamedGroups`（Java 20 或更高版本）设置，或通过系统属性 `jdk.tls.namedGroups` 为之后创建的每个引擎和套接字设置：
@@ -595,6 +667,7 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   `ML-KEM` 及其参数集（如 `ML-KEM-768`）。
 - 名称匹配不区分大小写。未知名称、另一协议族的名称以及重复项会被忽略。若列表最终不包含任何组，握手会在开始前失败。
 - 系统属性在创建引擎、套接字或服务器套接字时读取，因此可在运行时更改。空值表示使用默认值。
+- TLCP 和 DTLCP 不协商命名组，固定使用 `curveSM2`，该系统属性对它们不起作用。
 - 客户端为其第一个组发送密钥共享。如果该组是混合组，它还会为其第一条椭圆曲线添加一个密钥共享，从而在与缺少混合组的服务器通信时节省一次往返。
 - 服务器按照其列表中组的种类（混合、椭圆曲线、有限域）顺序处理：它选择与客户端共同拥有的第一种类型，即使这需要 HelloRetryRequest；在该类型内，它优先选择客户端已发送密钥共享的组。因此，只要客户端支持，排在经典组之前的混合组就会被选中。在剩余的组中，由服务器的顺序决定；如果设置了
   `SSLParameters.setUseCipherSuitesOrder(false)`，则由客户端的顺序决定。
@@ -607,9 +680,9 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 
 - TLS 在默认 openHiTLS 库上下文上运行。通过 `ProviderConfig.loadProvider(...)` 加载的提供者不会被协议栈使用。
 - 密钥管理器返回的私钥以 PKCS#8 形式交给 openHiTLS，因此
-  `PrivateKey.getEncoded()` 必须返回它。无法导出的密钥不受支持。测试覆盖了 RSA、EC 和 ML-DSA 密钥。
+  `PrivateKey.getEncoded()` 必须返回它。无法导出的密钥不受支持。测试覆盖了 RSA、EC、SM2 和 ML-DSA 密钥。
 - 传递给 `SSLContext.init` 的 `SecureRandom` 会被忽略；openHiTLS 使用自己的 DRBG。
-- 不暴露 TLCP、PSK 和 CCM_8 密码套件。
+- 不暴露 PSK 和 CCM_8 密码套件，也不暴露使用 SM9 或 RSA 的 TLCP 套件。
 - 不支持重协商。
 - 收到对端的 `close_notify` 后会自动应答。本地调用 `SSLSocket.shutdownOutput()` 后仍可接收对端数据。
 - 没有对端 close_notify 的流结束默认按正常结束上报。将系统属性
@@ -619,7 +692,7 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   同名的 `-D` 系统属性无效。规则可指定套件组成部分，如 `DHE`、`AES_128_CBC`、`SHA1`，
   也可用 `TLS_RSA_*`、`TLS_*_CBC_*` 等模式匹配套件。带通配符的模式必须以 `TLS_` 开头，否则首次使用时
   会抛出 `ExceptionInInitializerError`。TLS 1.2 的 `CBC_SHA` 套件同时检查记录 MAC 使用的 SHA-1
-  和 PRF 使用的 SHA-256。
+  和 PRF 使用的 SHA-256。TLCP 套件的组成部分为 `ECC` 或 `ECDHE`、`SM2`、`SM3`、`SM4`，以及 `SM4_GCM` 或 `SM4_CBC`。
 - 普通 `X509TrustManager` 接受证书链后，提供者再按该属性检查证书签名、公钥、命名曲线和密钥长度。
   若链尾证书是信任管理器列出的信任锚，则跳过该证书。禁用曲线时应单独列出曲线名，例如 `secp256r1`。
   `keySize` 支持 `<`、`<=`、`>`、`>=`、`==` 和 `!=`。
@@ -660,19 +733,19 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 会话恢复：
 
 - 客户端仅向具有相同对端、服务器名称和端点标识算法的连接提供缓存会话，因为恢复的握手不会再次向信任管理器出示证书。
-- 如果客户端的最高启用版本是 (D)TLS 1.2，openHiTLS 会从会话中获取恢复 ClientHello 的服务器名称，并且仅当服务器确认了该名称时才将其保留在会话中。因此，此类客户端只有在服务器确认了名称的情况下才会以该服务器名称恢复；否则会执行完整握手。
+- 如果客户端的最高启用版本是 (D)TLS 1.2，或使用 TLCP 或 DTLCP，openHiTLS 会从会话中获取恢复 ClientHello 的服务器名称，并且仅当服务器确认了该名称时才将其保留在会话中。因此，此类客户端只有在服务器确认了名称的情况下才会以该服务器名称恢复；否则会执行完整握手。
 - 服务器会将要求客户端认证和不要求客户端认证时建立的会话分开保存。在另一设置下提供的会话不会被恢复：TLS 1.2 回退到完整握手，TLS 1.3 握手失败，客户端丢弃该会话。
 - 通过票据恢复后，服务器会话仅包含客户端的叶子证书。
 - 由票据承载的会话在线上没有标识符；此时 `SSLSession.getId()` 返回本地生成的标识符。
 - 客户端和服务端先清除过期会话，容量不足时按握手完成顺序淘汰最早的一项。
   客户端同步更新会话 ID 和对端索引。服务端每次恢复前按当前超时检查会话。应用数据收发不改变 `SSLSession.getLastAccessedTime()`。
-- (D)TLS 1.2 按会话 ID 恢复。(D)TLS 1.3 服务端按票据的 SHA-256 摘要查找原会话的本地证书链，由原生层验证票据。
+- (D)TLS 1.2、TLCP 和 DTLCP 按会话 ID 恢复。(D)TLS 1.3 服务端按票据的 SHA-256 摘要查找原会话的本地证书链，由原生层验证票据。
   延长超时不会改变已签发票据的有效期。原会话过期、被淘汰或调用 `SSLSession.invalidate()` 后，对应票据无法再用于恢复。
 
 服务器端：
 
-- 当第一个 ClientHello 到达时，会在协议版本和密码套件尚不可知时就向密钥管理器请求证书（对于 DTLS，还在 cookie 交换之前）。每种密钥类型安装一个证书，由协议栈从中选择。
-- 如果请求的服务器名称匹配某个 `SNIMatcher`，或者未设置匹配器，则该名称会被接受。仅当服务器未启用 (D)TLS 1.3 时，openHiTLS 才会将确认放入 (D)TLS 1.2 ServerHello。
+- 当第一个 ClientHello 到达时，会在协议版本和密码套件尚不可知时就向密钥管理器请求证书（对于 DTLS，还在 cookie 交换之前）。每种密钥类型安装一个证书，由协议栈从中选择。TLCP 和 DTLCP 安装一对证书。
+- 如果请求的服务器名称匹配某个 `SNIMatcher`，或者未设置匹配器，则该名称会被接受。仅当服务器未启用 (D)TLS 1.3 时，openHiTLS 才会将确认放入 (D)TLS 1.2 ServerHello。在 TLCP 和 DTLCP 中总会确认。
 
 互操作性：
 
@@ -684,16 +757,23 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   mvn test -Dtest=HiTlsDtlsEngineTest
   ```
 
+- TLCP 和 DTLCP 自动化测试的两端也都使用 openHiTLS。
+
+  ```bash
+  mvn test -Dtest='HiTlsTlcp*Test,HiTlsDtlcp*Test,TlcpCertificatesTest'
+  ```
+
 - 在测试套件之外手动运行：在两个角色中针对 OpenSSL 3.0 运行 DTLS 1.2，也包括丢失数据报的情况；针对 Go 1.24 和 OpenSSL 3.5 使用 X25519MLKEM768 运行 TLS 1.3；针对
   OpenSSL 3.5 使用 SecP256r1MLKEM768、SecP384r1MLKEM1024 和 ffdhe 组运行 TLS 1.3，并使用 ML-DSA
-  证书。DTLS 1.3 的混合组和 ML-DSA 仅在两个 openHiTLS 端点之间测试过。
+  证书。DTLS 1.3 的混合组和 ML-DSA 仅在两个 openHiTLS 端点之间测试过。TLCP 和 DTLCP 与 gotlcp 1.6.3 互通，
+  TLCP 与腾讯 Kona 1.0.25 互通，均覆盖两个角色、全部四个套件、客户端认证、ALPN 和会话恢复。Kona 的客户端认证要求同时提供两张证书。
 - 与其他实现进行 DTLS 1.2 互通时，需要对 openHiTLS（见提交
   0ca993d）在线上发送或遗漏的内容做三处修正。提供者在协议栈之外进行这些修正，且当协议栈自行处理时，每项修正都会让位：
   - 当库使用 DTLCP 构建时，为所有 DTLS 版本设置的 openHiTLS 服务器会在 DTLCP 版本 0x0101 下发送其 HelloVerifyRequest。OpenSSL 会丢弃这样的记录，NSS
     会拒绝它，因此提供者按照 RFC 6347 第 4.2.1 节的要求，将 DTLS 1.0 放入这些记录。
   - 同时启用了 DTLS 1.3 的服务器不会应答 DTLS 1.2 客户端在丢失 HelloVerifyRequest 后再次发送的 ClientHello。提供者会再次发送
     HelloVerifyRequest。
-  - 发送 DTLS 1.2 握手最后一个 flight 的一方（服务器，或恢复会话的客户端）仅在其上一个 flight 之后约一秒内应答对端重复的 Finished。像 OpenSSL 那样等待一秒再重发任何内容的对端，将永远无法完成最后一个 flight 丢失的握手。提供者会保留该 flight 并再次发送；参见“使用 DTLS”下关于 `NEED_WRAP` 的说明。
+  - 发送 DTLS 1.2 握手最后一个 flight 的一方（服务器，或恢复会话的客户端）仅在其上一个 flight 之后约一秒内应答对端重复的 Finished。像 OpenSSL 那样等待一秒再重发任何内容的对端，将永远无法完成最后一个 flight 丢失的握手。提供者会保留该 flight 并再次发送；参见“使用 DTLS”下关于 `NEED_WRAP` 的说明。DTLCP 采用同样的处理。
 - 如果在处理服务器的第一个 flight 期间（例如服务器证书被拒绝时）触发告警，openHiTLS 上的 TLS 1.3 客户端会以未加密方式发送该告警。服务器端的另一实现可能会报告解密错误，而不是该告警。
 - 使用默认组时，openHiTLS 上的 TLS 1.3 客户端会为 X25519MLKEM768 和
   x25519 发送密钥共享。Java 8 的 SunJSSE 没有这两个组，会请求第二个 ClientHello，并且之后不会恢复会话。对此类服务器，每个 TLS 1.3 连接都是完整握手；TLS 1.2 会话会被恢复。
@@ -743,7 +823,7 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - `SHA224withRSA/PSS`、`SHA256withRSA/PSS`、`SHA384withRSA/PSS`、`SHA512withRSA/PSS`
 - 不支持 `SM3withRSA/PSS`，因为原生 RSA-PSS 参数路径会拒绝 SM3。
 - `SHA256withECDSA`、`SHA384withECDSA`、`SHA512withECDSA`
-- `SM3withSM2`
+- `SM3withSM2`，OID 别名 `1.2.156.10197.1.501`
 
 ### 密钥生成算法
 
@@ -772,15 +852,18 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - `TLSv1.2`：启用 TLSv1.2；可通过 `setEnabledProtocols` 添加 TLSv1.3
 - `DTLS`、`DTLSv1.3`：启用 DTLSv1.3 和 DTLSv1.2
 - `DTLSv1.2`：启用 DTLSv1.2；可通过 `setEnabledProtocols` 添加 DTLSv1.3
+- `TLCP`、`TLCPv1.1`：TLCPv1.1
+- `DTLCP`、`DTLCPv1.1`：DTLCPv1.1
 
 ### TLS 密码套件
 
-名称是标准 JSSE 名称。仅当已加载的 openHiTLS 构建提供某个套件时，该套件才会被列为支持。
+名称是标准 JSSE 名称，TLCP 套件采用 openHiTLS 的名称。仅当已加载的 openHiTLS 构建提供某个套件时，该套件才会被列为支持。
 
 默认启用：
 
 - TLS 1.3 和 DTLS 1.3：`TLS_AES_256_GCM_SHA384`、`TLS_AES_128_GCM_SHA256`、`TLS_CHACHA20_POLY1305_SHA256`
 - TLS 1.2 和 DTLS 1.2：`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`、`TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`、`TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
+- TLCP 和 DTLCP：`TLS_ECC_SM4_GCM_SM3`、`TLS_ECC_SM4_CBC_SM3`
 
 支持，但需通过 `setEnabledCipherSuites` 启用：
 
@@ -788,6 +871,7 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`、`TLS_ECDHE_ECDSA_WITH_AES_128_CCM`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`、`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`
+- TLCP 和 DTLCP：`TLS_ECDHE_SM4_GCM_SM3`、`TLS_ECDHE_SM4_CBC_SM3`
 
 根据 [RFC 10015 第 3、4 节](https://www.rfc-editor.org/rfc/rfc10015.html#section-3)，
 TLS 和 DTLS 1.2 不提供或选择 `TLS_DHE_*` 和 `TLS_RSA_WITH_*`。这不影响 `TLS_ECDHE_RSA_*`。

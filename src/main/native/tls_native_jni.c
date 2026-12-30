@@ -14,7 +14,8 @@
  */
 
 /*
- * JNI glue between org.openhitls.crypto.core.TlsNative and the openHiTLS TLS/DTLS stack.
+ * JNI glue between org.openhitls.crypto.core.TlsNative and the openHiTLS protocol stack: TLS, DTLS,
+ * TLCP (GB/T 38636-2020) and DTLCP (GM/T 0128-2023).
  *
  * Each connection owns a HITLS_Ctx and a custom BSL_UIO that never touches a socket:
  *  - the read callback serves the network bytes handed in by the JNI call in progress;
@@ -115,7 +116,7 @@
 #define DTLS10_VERSION_MINOR 0xff
 /* Both bytes of the DTLCP version 0x0101. */
 #define DTLCP_VERSION_BYTE 0x01
-/* How often the flight that ended a DTLS 1.2 handshake is sent again; a peer gives up earlier. */
+/* How often the flight that ended a DTLS 1.2 or DTLCP handshake is sent again; a peer gives up earlier. */
 #define LAST_FLIGHT_REPEAT_LIMIT 12
 
 typedef struct Datagram {
@@ -128,7 +129,10 @@ typedef struct {
     HITLS_Ctx *ctx;
     BSL_UIO *uio;
     bool isClient;
+    /* Records travel in datagrams: DTLS or DTLCP. */
     bool isDtls;
+    /* TLCP or DTLCP. */
+    bool isTlcp;
     bool retransmissionsDisabled;
 
     /* Valid only while a JNI call that may reach Java callbacks is in progress. */
@@ -155,7 +159,7 @@ typedef struct {
     uint32_t dgramWritten;
     /* The HelloVerifyRequest a server sent last, kept until it sends anything else. */
     Datagram *helloVerify;
-    /* DTLS 1.2: the flight that ended the handshake, if this side sent it; see KeepLastFlight. */
+    /* DTLS 1.2 and DTLCP: the flight that ended the handshake, if this side sent it; see KeepLastFlight. */
     Datagram *lastFlight;
     uint32_t lastFlightRepeats;
     /* The peer is sending its Finished again, and whether the stack has answered that. */
@@ -369,9 +373,10 @@ static bool OutQueueAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
  * it, and a server then answers the first ClientHello under the DTLCP version (0x0101), both in
  * the record header and in HelloVerifyRequest.server_version. OpenSSL drops such a record and NSS
  * rejects the message, so a DTLS 1.2 handshake with either never gets past the cookie exchange.
- * This provider does not offer DTLCP, so the records a server sends before the version is
- * negotiated get the version RFC 6347, section 4.2.1 asks for: DTLS 1.0. The HelloVerifyRequest
- * is not part of the handshake transcript, nothing else depends on the value.
+ * A DTLS connection of this provider does not offer DTLCP, so the records its server sends before
+ * the version is negotiated get the version RFC 6347, section 4.2.1 asks for: DTLS 1.0. The
+ * HelloVerifyRequest is not part of the handshake transcript, nothing else depends on the value.
+ * A DTLCP connection keeps 0x0101, which is its own version.
  */
 static void UseDtlsVersionBeforeNegotiation(uint8_t *data, uint32_t len)
 {
@@ -439,7 +444,9 @@ static bool DatagramAppend(TlsConn *conn, const uint8_t *data, uint32_t len)
         return false;
     }
     if (!conn->isClient) {
-        UseDtlsVersionBeforeNegotiation(node->data, len);
+        if (!conn->isTlcp) {
+            UseDtlsVersionBeforeNegotiation(node->data, len);
+        }
         free(conn->helloVerify);
         /* Without memory for the copy the request is simply not repeated. */
         conn->helloVerify = !conn->retransmissionsDisabled &&
@@ -520,7 +527,7 @@ static void DropLastFlight(TlsConn *conn)
  * peer that waits as long before it repeats anything finds its Finished dropped, and if it has
  * lost the last flight it never completes its handshake. The datagrams of that flight are
  * therefore kept and sent again as they were: for the peer that is the flight it has been waiting
- * for, or a duplicate of it.
+ * for, or a duplicate of it. DTLCP has the flights and the timer of DTLS 1.2, so it is the same there.
  */
 static void KeepLastFlight(TlsConn *conn, const Datagram *queuedBefore)
 {
@@ -532,7 +539,7 @@ static void KeepLastFlight(TlsConn *conn, const Datagram *queuedBefore)
         BSL_ERR_ClearError();
         return;
     }
-    if (version != HITLS_VERSION_DTLS12) {
+    if (version != HITLS_VERSION_DTLS12 && version != HITLS_VERSION_TLCP_DTLCP11) {
         return;
     }
     DropLastFlight(conn);
@@ -1213,7 +1220,10 @@ static void MessageCallback(int32_t sending, int32_t version, int32_t type, cons
     len -= header;
     bool is13 = version == HITLS_VERSION_TLS13 || version == HITLS_VERSION_DTLS13;
     if (conn->isClient && !sending && data[0] == HS_CERTIFICATE_REQUEST) {
-        CertificateRequestSchemes(conn, is13, body, len);
+        /* In TLCP the certificate types are followed by the CA names, there is no list of schemes. */
+        if (!conn->isTlcp) {
+            CertificateRequestSchemes(conn, is13, body, len);
+        }
     } else if (!conn->isClient && sending && data[0] == HS_SERVER_HELLO && is13) {
         /* Ticket selection is over. A full handshake must be able to issue new tickets. */
         (void)HITLS_CFG_SetTicketKeyCallback(HITLS_GetGlobalConfig(ctx), NULL);
@@ -1245,7 +1255,9 @@ static int32_t ClientHelloCallback(HITLS_Ctx *ctx, int32_t *alert, void *arg)
     }
     uint8_t *schemes = NULL;
     uint32_t schemesLen = 0;
-    if (HITLS_ClientHelloGetExtension(ctx, EXTENSION_SIGNATURE_ALGORITHMS_CERT, &schemes, &schemesLen) ==
+    /* A TLCP server ignores these extensions. */
+    if (!conn->isTlcp &&
+        HITLS_ClientHelloGetExtension(ctx, EXTENSION_SIGNATURE_ALGORITHMS_CERT, &schemes, &schemesLen) ==
         HITLS_CALLBACK_CLIENT_HELLO_EXTENSION_NOT_FOUND) {
         (void)HITLS_ClientHelloGetExtension(ctx, EXTENSION_SIGNATURE_ALGORITHMS, &schemes, &schemesLen);
     }
@@ -1462,14 +1474,19 @@ JNIEXPORT jstring JNICALL Java_org_openhitls_crypto_core_TlsNative_cipherSuiteNa
 
 /* ---- config ----------------------------------------------------------------------------- */
 
-static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool server)
+static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool tlcp, bool server)
 {
     static const uint8_t sessionIdCtx[] = "hitls4j";
     if (g_streamMethod == NULL) {
         ThrowByName(env, "java/lang/IllegalStateException", "TLS native layer is not initialized");
         return NULL;
     }
-    HITLS_Config *config = dtls ? HITLS_CFG_NewDTLSConfig() : HITLS_CFG_NewTLSConfig();
+    HITLS_Config *config;
+    if (tlcp) {
+        config = dtls ? HITLS_CFG_NewDTLCPConfig() : HITLS_CFG_NewTLCPConfig();
+    } else {
+        config = dtls ? HITLS_CFG_NewDTLSConfig() : HITLS_CFG_NewTLSConfig();
+    }
     if (config == NULL) {
         ThrowHitlsError(env, NULL, "HITLS_CFG_NewConfig", BSL_ERR_PeekLastError(), false);
         return NULL;
@@ -1486,7 +1503,7 @@ static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool server)
     if (ret == HITLS_SUCCESS && server) {
         ret = HITLS_CFG_SetSessionGetCb(config, FindSessionCallback);
     }
-    if (ret == HITLS_SUCCESS && server) {
+    if (ret == HITLS_SUCCESS && server && !tlcp) {
         ret = HITLS_CFG_SetPskFindSessionCallback(config, OfferedTicket);
     }
     if (ret == HITLS_SUCCESS && !server) {
@@ -1494,7 +1511,7 @@ static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool server)
         ret = HITLS_CFG_SetCertCb(config, CertCallback, NULL);
     }
     if (ret == HITLS_SUCCESS && server) {
-        /* Use IDs for (D)TLS 1.2. openHiTLS controls 1.3 tickets separately. */
+        /* Use IDs for (D)TLS 1.2 and (D)TLCP. openHiTLS controls 1.3 tickets separately. */
         ret = HITLS_CFG_SetSessionTicketSupport(config, false);
         if (ret == HITLS_SUCCESS) {
             ret = HITLS_CFG_SetClientHelloCb(config, ClientHelloCallback, NULL);
@@ -1509,7 +1526,7 @@ static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool server)
             ret = HITLS_CFG_SetSessionIdCtx(config, sessionIdCtx, (uint32_t)(sizeof(sessionIdCtx) - 1));
         }
         if (ret == HITLS_SUCCESS && dtls) {
-            /* Make a DTLS server prove the client address with a cookie before it commits state. */
+            /* Make a DTLS or DTLCP server prove the client address with a cookie before it commits state. */
             ret = HITLS_CFG_SetDtlsCookieExchangeSupport(config, true);
         }
     }
@@ -1522,17 +1539,17 @@ static HITLS_Config *NewConfig(JNIEnv *env, bool dtls, bool server)
 }
 
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew(JNIEnv *env, jclass cls,
-    jboolean dtls, jboolean server)
+    jboolean dtls, jboolean tlcp, jboolean server)
 {
     (void)cls;
-    return (jlong)(uintptr_t)NewConfig(env, dtls, server);
+    return (jlong)(uintptr_t)NewConfig(env, dtls, tlcp, server);
 }
 
 /* Ticket callbacks belong to the configuration. Keep a server's selection local to
  * one connection while sharing the SSLContext's native ticket key and lifetime. */
 static HITLS_Ctx *NewServerConnection(JNIEnv *env, HITLS_Config *shared, bool dtls)
 {
-    HITLS_Config *config = NewConfig(env, dtls, true);
+    HITLS_Config *config = NewConfig(env, dtls, false, true);
     if (config == NULL) {
         return NULL;
     }
@@ -1616,7 +1633,7 @@ static void ConnDestroy(JNIEnv *env, TlsConn *conn)
 }
 
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew(JNIEnv *env, jclass cls, jlong configHandle,
-    jboolean client, jboolean dtls, jboolean enable13)
+    jboolean client, jboolean dtls, jboolean tlcp, jboolean enable13)
 {
     (void)cls;
     HITLS_Config *config = (HITLS_Config *)(uintptr_t)configHandle;
@@ -1631,10 +1648,12 @@ JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew(JNIEnv 
     }
     conn->isClient = (client == JNI_TRUE);
     conn->isDtls = (dtls == JNI_TRUE);
+    conn->isTlcp = (tlcp == JNI_TRUE);
     conn->alertSent = ALERT_NONE;
     conn->alertReceived = ALERT_NONE;
 
-    conn->ctx = (!conn->isClient && enable13) ? NewServerConnection(env, config, conn->isDtls) : HITLS_New(config);
+    conn->ctx = (!conn->isClient && !conn->isTlcp && enable13) ? NewServerConnection(env, config, conn->isDtls)
+        : HITLS_New(config);
     if (conn->ctx == NULL) {
         int32_t err = BSL_ERR_PeekLastError();
         ConnDestroy(env, conn);
@@ -2076,6 +2095,109 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetCertifica
     free(key);
     if (ret != HITLS_SUCCESS) {
         ThrowHitlsError(env, NULL, "loading private key", ret, false);
+    }
+}
+
+/* Parses a DER certificate. Returns NULL with an exception pending on failure. */
+static HITLS_CERT_X509 *ParseCert(JNIEnv *env, HITLS_Config *config, jbyteArray der, const char *operation)
+{
+    uint32_t len = 0;
+    uint8_t *buf = CopyByteArray(env, der, &len);
+    if (buf == NULL) {
+        return NULL;
+    }
+    HITLS_CERT_X509 *cert = HITLS_CFG_ParseCert(config, buf, len, TLS_PARSE_TYPE_BUFF, TLS_PARSE_FORMAT_ASN1);
+    free(buf);
+    if (cert == NULL) {
+        ThrowHitlsError(env, NULL, operation, HITLS_CFG_ERR_LOAD_CERT_BUFFER, false);
+    }
+    return cert;
+}
+
+/*
+ * Installs the signing or the encryption certificate of a TLCP pair with its private key. The
+ * configuration owns whatever it took. Returns false with an exception pending on failure.
+ */
+static bool SetTlcpCertificate(JNIEnv *env, HITLS_Config *config, jbyteArray der, jbyteArray pkcs8Key,
+    bool encryption)
+{
+    const char *operation = encryption ? "loading encryption certificate" : "loading signing certificate";
+    HITLS_CERT_X509 *cert = ParseCert(env, config, der, operation);
+    if (cert == NULL) {
+        return false;
+    }
+    int32_t ret = HITLS_CFG_SetTlcpCertificate(config, cert, false, encryption);
+    if (ret != HITLS_SUCCESS) {
+        (void)HITLS_CFG_FreeCert(config, cert);
+        ThrowHitlsError(env, NULL, operation, ret, false);
+        return false;
+    }
+    uint32_t len = 0;
+    uint8_t *encoded = CopyByteArray(env, pkcs8Key, &len);
+    if (encoded == NULL) {
+        return false;
+    }
+    HITLS_CERT_Key *key = HITLS_CFG_ParseKey(config, encoded, len, TLS_PARSE_TYPE_BUFF, TLS_PARSE_FORMAT_ASN1);
+    BSL_SAL_CleanseData(encoded, len);
+    free(encoded);
+    ret = key == NULL ? HITLS_CFG_ERR_LOAD_KEY_BUFFER :
+        HITLS_CFG_SetTlcpPrivateKey(config, key, false, encryption);
+    if (ret != HITLS_SUCCESS) {
+        if (key != NULL) {
+            (void)HITLS_CFG_FreeKey(config, key);
+        }
+        ThrowHitlsError(env, NULL, encryption ? "loading encryption private key" : "loading signing private key",
+            ret, false);
+        return false;
+    }
+    return true;
+}
+
+/* Adds CA certificates to the pair that was installed last. Returns false with an exception pending on failure. */
+static bool AddTlcpIssuers(JNIEnv *env, HITLS_Config *config, jobjectArray issuers)
+{
+    jsize count = issuers == NULL ? 0 : (*env)->GetArrayLength(env, issuers);
+    for (jsize i = 0; i < count; i++) {
+        jbyteArray der = (jbyteArray)(*env)->GetObjectArrayElement(env, issuers, i);
+        HITLS_CERT_X509 *cert = ParseCert(env, config, der, "loading chain certificate");
+        if (der != NULL) {
+            (*env)->DeleteLocalRef(env, der);
+        }
+        if (cert == NULL) {
+            return false;
+        }
+        int32_t ret = HITLS_CFG_AddChainCert(config, cert, false);
+        if (ret != HITLS_SUCCESS) {
+            (void)HITLS_CFG_FreeCert(config, cert);
+            ThrowHitlsError(env, NULL, "loading chain certificate", ret, false);
+            return false;
+        }
+    }
+    return true;
+}
+
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetTlcpCertificates(JNIEnv *env, jclass cls,
+    jlong handle, jbyteArray signCertificate, jbyteArray signKey, jbyteArray encCertificate, jbyteArray encKey,
+    jobjectArray issuers)
+{
+    (void)cls;
+    TlsConn *conn = ConnFromHandle(env, handle);
+    if (conn == NULL) {
+        return;
+    }
+    if (!conn->isTlcp || signCertificate == NULL || signKey == NULL ||
+        (encCertificate == NULL) != (encKey == NULL)) {
+        ThrowByName(env, "java/lang/IllegalArgumentException",
+            "a TLCP connection takes a signing certificate and maybe an encryption certificate, each with its key");
+        return;
+    }
+    HITLS_Config *config = (HITLS_Config *)(uintptr_t)HITLS_GetConfig(conn->ctx);
+    /* Both certificates of a pair share one slot, and the chain attaches to that slot. */
+    if (!SetTlcpCertificate(env, config, signCertificate, signKey, false) ||
+        (encCertificate != NULL && !SetTlcpCertificate(env, config, encCertificate, encKey, true)) ||
+        !AddTlcpIssuers(env, config, issuers)) {
+        /* Half a pair must not be used. */
+        (void)HITLS_RemoveCertAndKey(conn->ctx);
     }
 }
 

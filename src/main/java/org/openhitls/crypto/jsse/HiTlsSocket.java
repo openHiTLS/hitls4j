@@ -343,7 +343,7 @@ final class HiTlsSocket extends SSLSocket {
     /** Reads more bytes from the transport. Returns false at end of stream. */
     private boolean fillNetworkBuffer() throws IOException {
         // A reusable transport may carry another protocol immediately after close_notify.
-        int limit = autoClose ? netIn.capacity() : HiTlsEngine.tlsRecordLength(netIn);
+        int limit = autoClose ? netIn.capacity() : engine.recordLength(netIn);
         netIn.compact();
         try {
             Buffers.limit(netIn, limit);

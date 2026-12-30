@@ -22,7 +22,7 @@ import javax.net.ssl.SSLException;
 import org.openhitls.crypto.jce.provider.NativeLoader;
 
 /**
- * JNI bindings for the openHiTLS TLS/DTLS protocol stack.
+ * JNI bindings for the openHiTLS protocol stack: TLS, DTLS, TLCP and DTLCP.
  *
  * <p>Not part of the public API, although the class and its methods must be visible to the
  * JSSE and JCE code of this provider, which lives in other packages. The signatures, the
@@ -46,6 +46,8 @@ public final class TlsNative {
     public static final int VERSION_DTLS12 = 0xfefd;
     /** DTLS 1.3 protocol version on the wire. */
     public static final int VERSION_DTLS13 = 0xfefc;
+    /** Protocol version on the wire of both TLCP 1.1 and DTLCP 1.1. */
+    public static final int VERSION_TLCP11 = 0x0101;
 
     /** The operation completed. */
     public static final int STATUS_OK = 0;
@@ -105,6 +107,10 @@ public final class TlsNative {
         /**
          * Validates the certificate chain presented by the peer.
          *
+         * <p>A TLCP or DTLCP peer has two leaves that share their issuers. The signing certificate
+         * comes first, in a call of its own. A second call presents the encryption certificate if
+         * the connection uses it: always on a client, with an ECDHE cipher suite on a server.</p>
+         *
          * @param derChain the peer chain, leaf first, each certificate DER encoded
          * @return one of the {@code VERIFY_*} constants
          */
@@ -112,14 +118,15 @@ public final class TlsNative {
 
         /**
          * Asks for the local certificate. The implementation installs it with
-         * {@link #connSetCertificate}; leaving the connection without a certificate is valid
-         * for a client that has none to offer.
+         * {@link #connSetCertificate} or {@link #connSetTlcpCertificates}; leaving the connection
+         * without a certificate is valid for a client that has none to offer.
          *
          * <p>A client is asked when the server requests a certificate. A server is asked for
          * every ClientHello, right after {@link #serverNameRequested} and before the protocol
          * version and the cipher suite have been negotiated.</p>
          *
-         * @param clientSchemes shared CertificateVerify scheme IDs in preference order, null on servers
+         * @param clientSchemes shared CertificateVerify scheme IDs in preference order, null on servers.
+         *                      TLCP and DTLCP do not negotiate schemes, the array is empty then.
          * @return {@code true} to continue the handshake, {@code false} to abort it
          */
         boolean selectCertificate(int[] clientSchemes);
@@ -192,7 +199,13 @@ public final class TlsNative {
 
     // ---- config ----------------------------------------------------------------------------
 
-    public static native long configNew(boolean dtls, boolean server) throws SSLException;
+    /**
+     * Creates a config for one protocol family.
+     *
+     * @param dtls whether records travel in datagrams (DTLS, DTLCP) or in a stream (TLS, TLCP)
+     * @param tlcp whether the protocol is TLCP or DTLCP
+     */
+    public static native long configNew(boolean dtls, boolean tlcp, boolean server) throws SSLException;
 
     public static native void configFree(long config);
 
@@ -201,13 +214,16 @@ public final class TlsNative {
     // ---- connection setup ------------------------------------------------------------------
 
     /**
-     * Creates a connection from a config. {@code dtls} must match the protocol family the
-     * config was created for. A server that enables 1.3 needs its own ticket callback state.
+     * Creates a connection from a config. {@code dtls} and {@code tlcp} must match the protocol
+     * family the config was created for. A server that enables 1.3 needs its own ticket callback
+     * state. TLCP and DTLCP have a single version, so {@code enable13} does not apply to them.
      */
-    public static native long connNew(long config, boolean client, boolean dtls, boolean enable13) throws SSLException;
+    public static native long connNew(long config, boolean client, boolean dtls, boolean tlcp, boolean enable13)
+        throws SSLException;
 
     public static native void connFree(long conn);
 
+    /** Sets the version range of a TLS or DTLS connection; the version of TLCP and DTLCP is fixed. */
     public static native void connSetVersions(long conn, int minVersion, int maxVersion) throws SSLException;
 
     /**
@@ -271,6 +287,19 @@ public final class TlsNative {
      */
     public static native void connSetCertificate(long conn, byte[][] derChain, byte[] pkcs8Key) throws SSLException;
 
+    /**
+     * Installs the certificates of a TLCP or DTLCP connection. If that fails, the connection is
+     * left without certificates.
+     *
+     * @param signCertificate the DER encoded signing certificate
+     * @param signKey the unencrypted PKCS#8 encoding of its private key
+     * @param encCertificate the DER encoded encryption certificate; null on a client without one
+     * @param encKey the unencrypted PKCS#8 encoding of its private key; null without a certificate
+     * @param issuers the DER encoded CA certificates to send along, may be null
+     */
+    public static native void connSetTlcpCertificates(long conn, byte[] signCertificate, byte[] signKey,
+            byte[] encCertificate, byte[] encKey, byte[][] issuers) throws SSLException;
+
     public static native void connClearCertificates(long conn);
 
     // ---- handshake and record I/O ----------------------------------------------------------
@@ -330,7 +359,11 @@ public final class TlsNative {
 
     public static native int connGetCipherSuite(long conn);
 
-    /** Returns the peer chain, leaf first, or {@code null} if the peer sent no certificate. */
+    /**
+     * Returns the peer chain, leaf first, or {@code null} if the peer sent no certificate. For TLCP
+     * and DTLCP these are the certificates as they were received, starting with the signing one. An
+     * encryption certificate among them has not been verified if the connection does not use it.
+     */
     public static native byte[][] connGetPeerCertificates(long conn);
 
     /** Returns the DER encoding of the local certificate currently selected, or {@code null}. */

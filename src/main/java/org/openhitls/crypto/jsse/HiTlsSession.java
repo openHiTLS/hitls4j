@@ -121,9 +121,19 @@ final class HiTlsSession extends ExtendedSSLSession {
     }
 
     void checkConstraints(AlgorithmConstraints constraints, X509Certificate[] anchors) throws CertificateException {
-        checkPeerSignatures(peerCertificates, anchors);
-        DisabledAlgorithms.checkConstraints(peerCertificates, anchors, constraints);
-        DisabledAlgorithms.checkConstraints(localCertificates, null, constraints);
+        for (X509Certificate[] chain : chains(peerCertificates)) {
+            checkPeerSignatures(chain, anchors);
+            DisabledAlgorithms.checkConstraints(chain, anchors, constraints);
+        }
+        for (X509Certificate[] chain : chains(localCertificates)) {
+            DisabledAlgorithms.checkConstraints(chain, null, constraints);
+        }
+    }
+
+    /** TLCP reports two chains as one array. */
+    private X509Certificate[][] chains(X509Certificate[] certificates) {
+        return HiTlsProtocol.TLCP11.equals(protocol) || HiTlsProtocol.DTLCP11.equals(protocol)
+            ? TlcpCertificates.chains(certificates) : new X509Certificate[][] {certificates};
     }
 
     void addTicket(ByteBuffer id, int lifetime) {

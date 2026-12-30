@@ -4,7 +4,7 @@ English | [简体中文](README-zh.md)
 
 HiTLS4J is a Java Cryptography Extension (JCE) provider that wraps the native openHiTLS cryptographic library. It provides a complete implementation of the JCE API, allowing Java applications to use the cryptographic algorithms provided by openHiTLS through standard Java security interfaces.
 
-The provider also implements JSSE (`SSLContext`) on top of the openHiTLS protocol stack, so TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2 are available through the standard `javax.net.ssl` API.
+The provider also implements JSSE (`SSLContext`) on top of the openHiTLS protocol stack, so TLS 1.3, TLS 1.2, DTLS 1.3, DTLS 1.2, TLCP 1.1 and DTLCP 1.1 are available through the standard `javax.net.ssl` API.
 
 ## Overview
 
@@ -47,9 +47,9 @@ HiTLS4J provides the following cryptographic functionalities:
 - **EC/ECDSA/SM2**: Key pair generation for various curves (secp256r1, secp384r1, secp521r1, sm2p256v1)
 - **Symmetric Keys**: Generation for AES and SM4
 
-### TLS and DTLS (JSSE)
-- **Protocols**: TLS 1.3, TLS 1.2, DTLS 1.3 and DTLS 1.2, run by the openHiTLS protocol stack
-- **API**: `SSLContext`, `SSLEngine`, `SSLSocket`, `SSLServerSocket` and the socket factories; DTLS is available through `SSLEngine`
+### TLS, DTLS, TLCP and DTLCP (JSSE)
+- **Protocols**: TLS 1.3, TLS 1.2, DTLS 1.3, DTLS 1.2, TLCP 1.1 (GB/T 38636-2020) and DTLCP 1.1 (GM/T 0128-2023), run by the openHiTLS protocol stack
+- **API**: `SSLContext`, `SSLEngine`, `SSLSocket`, `SSLServerSocket` and the socket factories; DTLS and DTLCP are available through `SSLEngine`
 - **Authentication**: server and client authentication through the standard `X509KeyManager` and `X509TrustManager` interfaces, endpoint identification (`HTTPS`, `LDAPS`)
 - **Extensions**: SNI including `SNIMatcher`, ALPN, session resumption
 - **Key exchange groups**: hybrid post-quantum groups (X25519MLKEM768 by default, SecP256r1MLKEM768, SecP384r1MLKEM1024), elliptic curves and finite field groups, selected with `SSLParameters.setNamedGroups` or `jdk.tls.namedGroups`
@@ -617,6 +617,89 @@ ByteBuffer plaintext = ByteBuffer.allocate(engine.getSession().getApplicationBuf
   server engine with `createSSLEngine(peerHost, peerPort)` so the cookie carries that address; an
   engine created without a peer address produces a cookie without address information.
 
+### Using TLCP and DTLCP (JSSE)
+
+The `TLCP` and `DTLCP` contexts run the Chinese transport layer cryptography protocol (GB/T
+38636-2020) and its datagram variant (GM/T 0128-2023) with SM2, SM3 and SM4. `TLCP` provides
+engines and sockets like `TLS`. `DTLCP` is used through `SSLEngine` like `DTLS`, and the notes above
+on datagrams, retransmissions and cookies hold for it. A connection never negotiates between TLS
+and TLCP, so a server for both needs two contexts and two ports.
+
+```java
+// Ahead of the JDK's own providers, which cannot read SM2 certificates.
+Security.insertProviderAt(new HiTls4jProvider(), 1);
+
+// One key store with both keys, here from sign.p12 and enc.p12.
+KeyStore keyStore = KeyStore.getInstance("PKCS12");
+keyStore.load(null, null);
+for (String alias : new String[] {"sign", "enc"}) {
+    KeyStore source = KeyStore.getInstance("PKCS12");
+    try (InputStream in = new FileInputStream(alias + ".p12")) {
+        source.load(in, password);
+    }
+    keyStore.setKeyEntry(alias, source.getKey(alias, password), password, source.getCertificateChain(alias));
+}
+KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+kmf.init(keyStore, password);
+
+SSLContext context = SSLContext.getInstance("TLCP", HiTls4jProvider.PROVIDER_NAME);
+context.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+```
+
+Sockets and engines of this context are used as shown for TLS and DTLS.
+
+| Cipher suite | Name in GB/T 38636 | Value | Enabled by default |
+|--------------|--------------------|-------|--------------------|
+| `TLS_ECC_SM4_GCM_SM3` | ECC_SM4_GCM_SM3 | 0xE053 | yes |
+| `TLS_ECC_SM4_CBC_SM3` | ECC_SM4_CBC_SM3 | 0xE013 | yes |
+| `TLS_ECDHE_SM4_GCM_SM3` | ECDHE_SM4_GCM_SM3 | 0xE051 | no |
+| `TLS_ECDHE_SM4_CBC_SM3` | ECDHE_SM4_CBC_SM3 | 0xE011 | no |
+
+- The ECC suites encrypt the secret to the encryption key of the server and have no forward secrecy.
+- The ECDHE suites agree on a key with the encryption certificates of both sides. They always
+  authenticate the client, whatever `setNeedClientAuth` says, and fail with a client that lacks
+  either certificate. Enable them where every client has both.
+
+Certificates:
+
+- A server needs two certificates with different SM2 keys: one to sign (key usage
+  `digitalSignature` or `nonRepudiation`) and one to encrypt (`keyEncipherment`, `dataEncipherment`
+  or `keyAgreement`). The key usage extension tells them apart and is required. The aliases do not matter.
+- A client with an ECDHE suite needs both as well. With an ECC suite the signing certificate is
+  enough for client authentication.
+- The provider starts from the alias the key manager chooses for the key type `EC` and finds the
+  other certificate through `getServerAliases` or `getClientAliases`. If there are several pairs, it
+  prefers valid certificates, then those with the same issuer or subject, then the chosen alias. A
+  key manager that chooses no alias declines to authenticate.
+- The provider has to come before `SunEC` in the list of security providers. Otherwise loading the
+  key store or the handshake fails with `Unknown named curve: 1.2.156.10197.1.301`. In this position
+  the JDK in turn reads EC certificates only if they use a curve of this provider: secp256r1,
+  secp384r1, secp521r1 or sm2p256v1.
+- The `openssl` command signs SM2 certificates with an empty signer ID by default. This provider
+  verifies with the usual ID of GM/T 0009, so the handshake fails with `Signature does not match`. Pass
+  the ID wherever a certificate is signed:
+
+  ```bash
+  openssl x509 -req -in sign.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sm3 \
+    -sigopt distid:1234567812345678 -extfile sign.ext -out sign.crt
+  ```
+
+Trust:
+
+- A client asks its trust manager about both certificates of the server. The signing certificate
+  goes through the usual methods, including endpoint identification. The encryption certificate goes
+  through the two-argument `checkServerTrusted`, without a host name check.
+- A server asks its trust manager about the signing certificate of the client. The JDK's trust
+  manager turns down every client certificate that cannot sign. If the suite uses the encryption
+  certificate, the provider therefore checks it itself: it has to be valid, permitted by the
+  algorithm restrictions, and issued by the same CA key as the signing certificate or be a trust anchor.
+  Its revocation status is not checked. In all other cases the trust manager decides.
+- `SSLSession.getPeerCertificates()` returns the signing certificate, the encryption certificate and
+  then the CA certificates. A server leaves out the encryption certificate of a client if the suite
+  did not use it, because it has not been checked.
+- JDK 8 updates without TLS 1.3 support (seen with 8u152) cannot be used. Their trust manager fails
+  on the protocol name, as it does for TLS 1.3 and DTLS.
+
 ### Key Exchange Groups (JSSE)
 
 The groups of a connection are set with `SSLParameters.setNamedGroups` (Java 20 or later) or, for
@@ -652,6 +735,8 @@ java -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1 ...
   repetitions are ignored. A list that leaves no group makes the handshake fail before it starts.
 - The system property is read when an engine, socket or server socket is created, so it can be
   changed at run time. An empty value means the defaults.
+- TLCP and DTLCP have no groups to negotiate. They use `curveSM2`, and the system property does not
+  apply to them.
 - A client sends a key share for its first group. If that is a hybrid group it adds one for its
   first elliptic curve, which saves a round trip with servers that lack the hybrid group.
 - A server goes by kinds of groups (hybrid, elliptic curve, finite field) in the order of its
@@ -672,9 +757,9 @@ General:
   `ProviderConfig.loadProvider(...)` is not used by the protocol stack.
 - The private key returned by the key manager is handed to openHiTLS in PKCS#8 form, so
   `PrivateKey.getEncoded()` must return it. Keys that cannot be exported are not supported.
-  RSA, EC and ML-DSA keys are covered by the tests.
+  RSA, EC, SM2 and ML-DSA keys are covered by the tests.
 - The `SecureRandom` passed to `SSLContext.init` is ignored; openHiTLS uses its own DRBG.
-- TLCP, PSK and CCM_8 cipher suites are not exposed.
+- PSK and CCM_8 cipher suites are not exposed, nor are the TLCP suites with SM9 or RSA.
 - Renegotiation is not supported.
 - The provider replies to the peer's `close_notify` automatically. After a local
   `SSLSocket.shutdownOutput()`, the application can still read from the peer.
@@ -688,7 +773,8 @@ General:
   Rules can name a suite component such as `DHE`, `AES_128_CBC` or `SHA1`, or match a suite
   with a pattern such as `TLS_RSA_*` or `TLS_*_CBC_*`. A wildcard outside a pattern starting
   with `TLS_` causes an `ExceptionInInitializerError` on first use. For TLS 1.2 `CBC_SHA`
-  suites, both the SHA-1 record MAC and the SHA-256 PRF count.
+  suites, both the SHA-1 record MAC and the SHA-256 PRF count. The components of the TLCP suites are
+  `ECC` or `ECDHE`, `SM2`, `SM3`, `SM4` and `SM4_GCM` or `SM4_CBC`.
 - After a plain `X509TrustManager` accepts a chain, the provider checks certificate signatures,
   public keys, named curves and key sizes against that property. It skips a final certificate listed
   as a trust anchor. To disable a curve, list its name alone, for example `secp256r1`.
@@ -758,8 +844,8 @@ Session resumption:
 - A client offers a cached session only to a connection with the same peer, server name and
   endpoint identification algorithm, because a resumed handshake does not show the certificate to
   the trust manager again.
-- If the highest enabled version of a client is (D)TLS 1.2, openHiTLS takes the server name of a
-  resumption ClientHello from the session, and it keeps the name there only if the server
+- If the highest enabled version of a client is (D)TLS 1.2, and in TLCP and DTLCP, openHiTLS takes the
+  server name of a resumption ClientHello from the session, and it keeps the name there only if the server
   acknowledged it. Such a client therefore resumes under a server name only if the server
   acknowledged the name; otherwise it does a full handshake.
 - A server keeps sessions that were set up with and without required client authentication
@@ -771,7 +857,7 @@ Session resumption:
 - Both sides remove expired sessions before evicting the earliest completed handshake at capacity.
   The client updates its ID and peer indexes together. The server checks the current timeout
   before each lookup. Application data does not change `SSLSession.getLastAccessedTime()`.
-- (D)TLS 1.2 resumes by session ID. For (D)TLS 1.3, the server indexes each ticket by its SHA-256
+- (D)TLS 1.2, TLCP and DTLCP resume by session ID. For (D)TLS 1.3, the server indexes each ticket by its SHA-256
   digest to recover the original local certificate chain. The native stack verifies the ticket.
   Extending the timeout cannot extend an issued ticket's lifetime. Expiration, eviction or
   `SSLSession.invalidate()` removes the issuing session and prevents its tickets from resuming.
@@ -780,10 +866,11 @@ Server side:
 
 - The key manager is asked for the certificates when the first ClientHello arrives, before the
   protocol version and the cipher suite are known (for DTLS also before the cookie exchange). One
-  certificate per key type is installed and the stack chooses among them.
+  certificate per key type is installed and the stack chooses among them. For TLCP and DTLCP it is
+  one pair.
 - A requested server name is accepted if it matches an `SNIMatcher` or if no matcher is set.
   openHiTLS puts the acknowledgement into a (D)TLS 1.2 ServerHello only if (D)TLS 1.3 is not
-  enabled on the server.
+  enabled on the server. In TLCP and DTLCP it always does.
 
 Interoperability:
 
@@ -796,10 +883,19 @@ Interoperability:
   mvn test -Dtest=HiTlsDtlsEngineTest
   ```
 
+- The TLCP and DTLCP tests use openHiTLS at both endpoints as well.
+
+  ```bash
+  mvn test -Dtest='HiTlsTlcp*Test,HiTlsDtlcp*Test,TlcpCertificatesTest'
+  ```
+
 - Run by hand, outside the test suite: DTLS 1.2 against OpenSSL 3.0 in both roles, also with lost
   datagrams; TLS 1.3 against Go 1.24 and OpenSSL 3.5 with X25519MLKEM768; TLS 1.3 against
   OpenSSL 3.5 with SecP256r1MLKEM768, SecP384r1MLKEM1024 and the ffdhe groups, and with ML-DSA
   certificates. DTLS 1.3 with hybrid groups and ML-DSA was tested only between openHiTLS endpoints.
+  TLCP and DTLCP against gotlcp 1.6.3, and TLCP against Tencent Kona 1.0.25, each in both roles with all
+  four suites, client authentication, ALPN and session resumption. Kona authenticates clients only
+  with both certificates.
 - DTLS 1.2 with other implementations needs three corrections to what openHiTLS (seen at commit
   0ca993d) puts on the wire or leaves out. The provider makes them outside the stack, and each of
   them steps aside once the stack does it by itself:
@@ -813,7 +909,7 @@ Interoperability:
     resumed session) answers a repeated Finished of the peer only for about a second after its
     previous flight. A peer that waits a second before it repeats anything, as OpenSSL does, would
     never complete a handshake whose last flight was lost. The provider keeps that flight and sends
-    it again; see the note on `NEED_WRAP` under "Using DTLS".
+    it again; see the note on `NEED_WRAP` under "Using DTLS". It does the same for DTLCP.
 - A TLS 1.3 client on openHiTLS sends an alert unencrypted if it is raised while the server's
   first flight is being processed, for example when the server certificate is rejected. Another
   implementation on the server side may then report a decryption error instead of the alert.
@@ -861,7 +957,7 @@ Interoperability:
 - `SHA224withRSA/PSS`, `SHA256withRSA/PSS`, `SHA384withRSA/PSS`, `SHA512withRSA/PSS`
 - `SM3withRSA/PSS` is not supported because the native RSA-PSS parameter path rejects SM3.
 - `SHA256withECDSA`, `SHA384withECDSA`, `SHA512withECDSA`
-- `SM3withSM2`
+- `SM3withSM2`, OID alias `1.2.156.10197.1.501`
 
 ### Key Generation Algorithms
 - `RSA`
@@ -887,19 +983,23 @@ Interoperability:
 - `TLSv1.2`: TLSv1.2 enabled; TLSv1.3 can be added with `setEnabledProtocols`
 - `DTLS`, `DTLSv1.3`: DTLSv1.3 and DTLSv1.2 enabled
 - `DTLSv1.2`: DTLSv1.2 enabled; DTLSv1.3 can be added with `setEnabledProtocols`
+- `TLCP`, `TLCPv1.1`: TLCPv1.1
+- `DTLCP`, `DTLCPv1.1`: DTLCPv1.1
 
 ### TLS Cipher Suites
-The names are the standard JSSE names. A suite is listed as supported only if the loaded openHiTLS build provides it.
+The names are the standard JSSE names, for TLCP those of openHiTLS. A suite is listed as supported only if the loaded openHiTLS build provides it.
 
 Enabled by default:
 - TLS 1.3 and DTLS 1.3: `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256`
 - TLS 1.2 and DTLS 1.2: `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`
+- TLCP and DTLCP: `TLS_ECC_SM4_GCM_SM3`, `TLS_ECC_SM4_CBC_SM3`
 
 Supported, to be enabled with `setEnabledCipherSuites`:
 - `TLS_AES_128_CCM_SHA256`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`, `TLS_ECDHE_ECDSA_WITH_AES_128_CCM`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`
 - `TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`, `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`
+- TLCP and DTLCP: `TLS_ECDHE_SM4_GCM_SM3`, `TLS_ECDHE_SM4_CBC_SM3`
 
 Under [RFC 10015 sections 3 and 4](https://www.rfc-editor.org/rfc/rfc10015.html#section-3),
 TLS and DTLS 1.2 never offer or select `TLS_DHE_*` or `TLS_RSA_WITH_*`. This leaves `TLS_ECDHE_RSA_*`

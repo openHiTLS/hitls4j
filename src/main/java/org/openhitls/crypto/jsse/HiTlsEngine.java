@@ -71,10 +71,10 @@ import org.openhitls.crypto.core.TlsNative;
 /**
  * {@link SSLEngine} on top of an openHiTLS connection.
  *
- * <p>The native connection reads from and writes to memory only. {@code unwrap} hands one TLS
- * record (or one DTLS datagram) to the stack; whatever the stack wants to send is queued natively
- * and leaves through {@code wrap}. The engine never blocks and has no delegated tasks: trust and
- * key manager calls run inside {@code wrap}/{@code unwrap}.</p>
+ * <p>The native connection reads from and writes to memory only. {@code unwrap} hands one TLS or
+ * TLCP record (or one DTLS or DTLCP datagram) to the stack; whatever the stack wants to send is
+ * queued natively and leaves through {@code wrap}. The engine never blocks and has no delegated
+ * tasks: trust and key manager calls run inside {@code wrap}/{@code unwrap}.</p>
  *
  * <p>Renegotiation is not supported. A peer's close_notify is answered with one of our own.</p>
  */
@@ -96,6 +96,10 @@ final class HiTlsEngine extends SSLEngine {
     private static final SecureRandom SESSION_ID_RANDOM = new SecureRandom();
 
     private static final String[] SERVER_KEY_TYPES = {"EC", "RSA", "RSASSA-PSS", "EdDSA", "Ed25519", "ML-DSA"};
+    /** SM2 keys are EC keys in the JCA. */
+    private static final String TLCP_KEY_TYPE = "EC";
+    /** The signature scheme of TLCP, sm2sig_sm3, in wire representation. */
+    private static final byte[] TLCP_SIGNATURE_SCHEME = {0x07, 0x08};
 
     /** A certificate chain that was handed to the stack. */
     private static final class Identity {
@@ -110,7 +114,10 @@ final class HiTlsEngine extends SSLEngine {
 
     private final HiTlsContextData context;
     private final SSLParametersImpl params;
+    private final HiTlsFamily family;
+    /** Whether the engine works on datagrams: DTLS and DTLCP. */
     private final boolean dtls;
+    private final boolean tlcp;
     private final Object lock = new Object();
     private final NativeCallbacks callbacks = new NativeCallbacks();
     private final List<Identity> identities = new ArrayList<>();
@@ -146,6 +153,8 @@ final class HiTlsEngine extends SSLEngine {
     private String peerKey;
     private List<SNIServerName> clientServerNames;
     private Throwable callbackFailure;
+    /** The accepted chain of a TLCP peer's signing certificate; null until there is one. */
+    private X509Certificate[] peerSigning;
     /** Aliases whose chains a server has installed; null until that has happened. */
     private Set<String> serverAliases;
     private String applicationProtocol;
@@ -157,7 +166,9 @@ final class HiTlsEngine extends SSLEngine {
         NativeCleanup.drainIfWorkerUnavailable();
         this.context = context;
         this.params = params;
-        this.dtls = context.dtls;
+        this.family = context.family;
+        this.dtls = family.datagram;
+        this.tlcp = family.tlcp;
         this.peerHost = peerHost;
         this.peerPort = peerPort;
     }
@@ -235,7 +246,7 @@ final class HiTlsEngine extends SSLEngine {
     @Override
     public String[] getSupportedCipherSuites() {
         // A disabled suite drops out of the supported list, as in SunJSSE; a disabled protocol or named group does not.
-        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames());
+        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames(family));
     }
 
     @Override
@@ -254,7 +265,7 @@ final class HiTlsEngine extends SSLEngine {
 
     @Override
     public String[] getSupportedProtocols() {
-        return HiTlsProtocol.supported(dtls);
+        return HiTlsProtocol.supported(family);
     }
 
     @Override
@@ -515,21 +526,35 @@ final class HiTlsEngine extends SSLEngine {
             name, null);
     }
 
+    private boolean enabled(String protocol) {
+        return HiTlsProtocol.contains(params.enabledProtocols, protocol) && permits(protocol);
+    }
+
     private void createConnection() throws SSLException {
-        String protocol13 = dtls ? HiTlsProtocol.DTLS13 : HiTlsProtocol.TLS13;
-        String protocol12 = dtls ? HiTlsProtocol.DTLS12 : HiTlsProtocol.TLS12;
-        String[] activeGroups = HiTlsNamedGroup.permitted(params.namedGroups, dtls, constraints);
-        byte[] groups = HiTlsNamedGroup.encode(activeGroups, dtls);
-        if (groups == null) {
-            throw new SSLHandshakeException("No supported named group is enabled (SSLParameters.setNamedGroups,"
-                + " system property " + HiTlsNamedGroup.PROPERTY + ", jdk.tls.disabledAlgorithms,"
-                + " AlgorithmConstraints)");
+        byte[] groups = null;
+        boolean enabled13 = false;
+        // For TLCP and DTLCP: their only version.
+        boolean enabled12;
+        if (tlcp) {
+            if (HiTlsNamedGroup.permittedForTlcp(params.namedGroups, constraints).length == 0) {
+                throw new SSLHandshakeException("The SM2 curve is not enabled (SSLParameters.setNamedGroups,"
+                    + " jdk.tls.disabledAlgorithms, AlgorithmConstraints)");
+            }
+            enabled12 = enabled(dtls ? HiTlsProtocol.DTLCP11 : HiTlsProtocol.TLCP11);
+        } else {
+            String[] activeGroups = HiTlsNamedGroup.permitted(params.namedGroups, dtls, constraints);
+            groups = HiTlsNamedGroup.encode(activeGroups, dtls);
+            if (groups == null) {
+                throw new SSLHandshakeException("No supported named group is enabled (SSLParameters.setNamedGroups,"
+                    + " system property " + HiTlsNamedGroup.PROPERTY + ", jdk.tls.disabledAlgorithms,"
+                    + " AlgorithmConstraints)");
+            }
+            // All supported (D)TLS 1.2 suites use ECDHE. Version 1.3 can also use non-EC groups.
+            enabled13 = enabled(dtls ? HiTlsProtocol.DTLS13 : HiTlsProtocol.TLS13)
+                && HiTlsNamedGroup.anyFor13(activeGroups, dtls);
+            enabled12 = enabled(dtls ? HiTlsProtocol.DTLS12 : HiTlsProtocol.TLS12)
+                && HiTlsNamedGroup.anyFor12(activeGroups, dtls);
         }
-        // All supported (D)TLS 1.2 suites use ECDHE. Version 1.3 can also use non-EC groups.
-        boolean enabled13 = HiTlsProtocol.contains(params.enabledProtocols, protocol13) && permits(protocol13)
-            && HiTlsNamedGroup.anyFor13(activeGroups, dtls);
-        boolean enabled12 = HiTlsProtocol.contains(params.enabledProtocols, protocol12) && permits(protocol12)
-            && HiTlsNamedGroup.anyFor12(activeGroups, dtls);
         boolean suites13 = false;
         boolean suites12 = false;
         int maxOverhead = 0;
@@ -556,9 +581,13 @@ final class HiTlsEngine extends SSLEngine {
                 + " or AlgorithmConstraints)");
         }
         HiTlsSignatureScheme.Selection schemes = policy.signatureSchemes(constraints);
+        if (tlcp && !schemes.permitsSm2()) {
+            throw new SSLHandshakeException("SM3withSM2 signatures are ruled out by jdk.tls.disabledAlgorithms"
+                + " or AlgorithmConstraints");
+        }
         boolean client = params.clientMode;
         HiTlsSessionContext sessions = client ? context.clientSessionContext : context.serverSessionContext;
-        long created = TlsNative.connNew(sessions.nativeConfig(), client, dtls, suites13);
+        long created = TlsNative.connNew(sessions.nativeConfig(), client, dtls, tlcp, suites13);
         // The cleanup thread frees under the engine's lock, so a handle is never released
         // while a native call that uses it is running (R-9).
         try {
@@ -570,15 +599,22 @@ final class HiTlsEngine extends SSLEngine {
         conn = created;
         handshakeSession = new HiTlsSession(sessions, getPeerHost(), getPeerPort(), dtls);
         handshakeSession.setSignatureSchemes(schemes);
-        int version13Id = dtls ? TlsNative.VERSION_DTLS13 : TlsNative.VERSION_TLS13;
-        int version12Id = dtls ? TlsNative.VERSION_DTLS12 : TlsNative.VERSION_TLS12;
-        TlsNative.connSetVersions(conn, suites12 ? version12Id : version13Id, suites13 ? version13Id : version12Id);
         int[] activeSuites = Arrays.copyOf(ids, count);
-        TlsNative.connSetCipherSuites(conn, activeSuites, !suites13);
-        TlsNative.connSetNamedGroups(conn, groups);
-        String[] handshakeSchemes = schemes.handshakeSchemes();
-        if (handshakeSchemes != null) {
-            TlsNative.connSetSignatureSchemes(conn, handshakeSchemes);
+        if (tlcp) {
+            // The version, the curve and the signature scheme are part of the protocol.
+            handshakeSession.setPeerSignatureAlgorithms(TLCP_SIGNATURE_SCHEME);
+            TlsNative.connSetCipherSuites(conn, activeSuites, true);
+        } else {
+            int version13Id = dtls ? TlsNative.VERSION_DTLS13 : TlsNative.VERSION_TLS13;
+            int version12Id = dtls ? TlsNative.VERSION_DTLS12 : TlsNative.VERSION_TLS12;
+            TlsNative.connSetVersions(conn, suites12 ? version12Id : version13Id,
+                suites13 ? version13Id : version12Id);
+            TlsNative.connSetCipherSuites(conn, activeSuites, !suites13);
+            TlsNative.connSetNamedGroups(conn, groups);
+            String[] handshakeSchemes = schemes.handshakeSchemes();
+            if (handshakeSchemes != null) {
+                TlsNative.connSetSignatureSchemes(conn, handshakeSchemes);
+            }
         }
 
         if (dtls) {
@@ -660,7 +696,7 @@ final class HiTlsEngine extends SSLEngine {
         negotiatedSuite = HiTlsCipherSuite.forId(TlsNative.connGetCipherSuite(conn));
 
         HiTlsSession established = handshakeSession;
-        established.setNegotiated(HiTlsProtocol.name(version),
+        established.setNegotiated(HiTlsProtocol.name(version, family),
             negotiatedSuite != null ? negotiatedSuite.name : HiTlsCipherSuite.NULL_SUITE);
         sessionReused = TlsNative.connIsSessionReused(conn);
         byte[] id = TlsNative.connGetSessionId(conn);
@@ -679,7 +715,9 @@ final class HiTlsEngine extends SSLEngine {
             byte[][] chain = TlsNative.connGetPeerCertificates(conn);
             if (chain != null) {
                 try {
-                    established.setPeerCertificates(decodeChain(chain));
+                    X509Certificate[] certificates = decodeChain(chain);
+                    established.setPeerCertificates(tlcp
+                        ? TlcpCertificates.reported(certificates, usesPeerEncryption()) : certificates);
                 } catch (CertificateException e) {
                     throw new SSLHandshakeException("Cannot decode the peer certificate chain: " + e.getMessage());
                 }
@@ -721,6 +759,11 @@ final class HiTlsEngine extends SSLEngine {
         if (socket == null) {
             publishSession();
         }
+    }
+
+    /** Whether the key exchange of a TLCP connection used the encryption certificate of the peer. */
+    private boolean usesPeerEncryption() {
+        return params.clientMode || (negotiatedSuite != null && negotiatedSuite.clientPair);
     }
 
     private void publishSession() {
@@ -910,24 +953,27 @@ final class HiTlsEngine extends SSLEngine {
         if (dtls) {
             return available;
         }
-        int recordLength = tlsRecordLength(src);
+        int recordLength = recordLength(src);
         return available >= recordLength ? recordLength : 0;
     }
 
-    /** Returns the header size until the header is complete, then the full record size. */
-    static int tlsRecordLength(ByteBuffer src) throws SSLException {
+    /** Returns the header size until the header is complete, then the full size of a stream record. */
+    int recordLength(ByteBuffer src) throws SSLException {
         if (src.remaining() < TLS_HEADER_SIZE) {
             return TLS_HEADER_SIZE;
         }
         int position = src.position();
         int type = src.get(position) & 0xff;
         int major = src.get(position + 1) & 0xff;
+        // TLCP has the major version 1. A TLS peer is let through as well: the stack turns it down with
+        // an alert, or reads the one the peer sends.
+        boolean known = major == 3 || (tlcp && major == 1);
         int bodyLength = ((src.get(position + 3) & 0xff) << 8) | (src.get(position + 4) & 0xff);
-        if (type < 20 || type > 24 || major != 3) {
-            throw new SSLException("Unrecognized TLS record, plaintext connection?");
+        if (type < 20 || type > 24 || !known) {
+            throw new SSLException("Unrecognized " + family + " record, plaintext connection?");
         }
         if (bodyLength > MAX_TLS_RECORD_BODY) {
-            throw new SSLException("TLS record is too long: " + bodyLength);
+            throw new SSLException(family + " record is too long: " + bodyLength);
         }
         return TLS_HEADER_SIZE + bodyLength;
     }
@@ -1341,11 +1387,15 @@ final class HiTlsEngine extends SSLEngine {
 
     // ---- certificates ------------------------------------------------------------------------
 
-    private static X509Certificate[] decodeChain(byte[][] derChain) throws CertificateException {
+    private X509Certificate[] decodeChain(byte[][] derChain) throws CertificateException {
         CertificateFactory factory = CertificateFactory.getInstance("X.509");
         X509Certificate[] chain = new X509Certificate[derChain.length];
-        for (int i = 0; i < derChain.length; i++) {
-            chain[i] = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(derChain[i]));
+        try {
+            for (int i = 0; i < derChain.length; i++) {
+                chain[i] = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(derChain[i]));
+            }
+        } catch (CertificateException e) {
+            throw tlcp ? TlcpCertificates.parseFailure(e) : e;
         }
         return chain;
     }
@@ -1418,6 +1468,43 @@ final class HiTlsEngine extends SSLEngine {
                 }
             }
             HostnameChecker.check(getPeerHost(), chain[0], identification);
+        }
+    }
+
+    /** Checks one of the two chains of a TLCP peer: the signing certificate comes first, in a call of its own. */
+    private X509Certificate[] checkTlcpTrusted(X509Certificate[] chain) throws CertificateException {
+        if (peerSigning == null) {
+            checkTrusted(chain);
+            peerSigning = chain;
+            return chain;
+        }
+        checkEncryptionTrusted(chain);
+        return TlcpCertificates.withEncryption(peerSigning, chain[0]);
+    }
+
+    /**
+     * Checks the encryption certificate of a TLCP peer. The endpoint identification is left to the
+     * signing certificate: that key proves who the peer is, and it signs the encryption certificate
+     * or the handshake that carries it.
+     */
+    private void checkEncryptionTrusted(X509Certificate[] chain) throws CertificateException {
+        X509Certificate encryption = chain[0];
+        TlcpCertificates.checkEncryption(peerSigning[0], encryption);
+        X509TrustManager trustManager = context.trustManager;
+        X509Certificate[] anchors = trustManager.getAcceptedIssuers();
+        if (params.clientMode) {
+            trustManager.checkServerTrusted(chain, TlcpCertificates.encryptionAuthType(encryption));
+        } else if (TlcpCertificates.sharesIssuer(peerSigning, encryption, anchors)) {
+            // The JDK's trust manager turns down a client certificate that cannot sign, whoever issued
+            // it. The CA is trusted already, for the signing certificate.
+            encryption.checkValidity();
+        } else {
+            trustManager.checkClientTrusted(chain, encryption.getPublicKey().getAlgorithm());
+        }
+        // What an extended trust manager applies to the signing certificate through the engine or socket.
+        DisabledAlgorithms.checkChain(chain, anchors, constraints);
+        if (handshakeSession != null) {
+            handshakeSession.checkPeerSignatures(chain, anchors);
         }
     }
 
@@ -1499,6 +1586,95 @@ final class HiTlsEngine extends SSLEngine {
         }
     }
 
+    /**
+     * Installs the certificates of a TLCP connection. A server needs both of them. So does a client
+     * if the cipher suite uses its encryption certificate; otherwise it may have the signing
+     * certificate only, or none. As in TLS, a key manager that chooses no alias has declined.
+     */
+    private void installTlcpIdentity(X509KeyManager keyManager, Principal[] issuers) throws SSLException {
+        boolean client = params.clientMode;
+        HiTlsCipherSuite suite = client ? HiTlsCipherSuite.forId(TlsNative.connGetCipherSuite(conn)) : null;
+        boolean optional = client && (suite == null || !suite.clientPair);
+        String chosen;
+        String[] aliases;
+        if (client) {
+            chosen = chooseClientAlias(keyManager, new String[] {TLCP_KEY_TYPE},
+                issuers == null ? null : issuers.clone());
+            aliases = keyManager.getClientAliases(TLCP_KEY_TYPE, issuers);
+        } else {
+            chosen = chooseServerAlias(keyManager, TLCP_KEY_TYPE);
+            aliases = keyManager.getServerAliases(TLCP_KEY_TYPE, null);
+        }
+        TlcpCertificates.Pair pair = chosen == null ? null
+            : TlcpCertificates.select(keyManager, chosen, aliases, optional);
+        if (pair == null) {
+            if (optional) {
+                return;
+            }
+            throw new SSLHandshakeException((client ? "The server chose " + suite + ", but the key manager"
+                : "The key manager") + " provides no pair of SM2 certificates with different keys, one to sign"
+                + " (key usage digitalSignature or nonRepudiation) and one to encrypt (keyEncipherment,"
+                + " dataEncipherment or keyAgreement)");
+        }
+        try {
+            DisabledAlgorithms.checkConstraints(pair.signing, null, constraints);
+            DisabledAlgorithms.checkConstraints(pair.encryption, null, constraints);
+        } catch (CertificateException e) {
+            if (optional && e instanceof DisabledAlgorithms.ConstraintViolation) {
+                return;
+            }
+            throw new SSLException("The certificates of alias '" + pair.signingAlias + "' and '"
+                + pair.encryptionAlias + "' are restricted", e);
+        }
+        byte[] signingKey = null;
+        byte[] encryptionKey = null;
+        try {
+            signingKey = encodedKey(keyManager, pair.signingAlias);
+            encryptionKey = pair.encryption == null ? null : encodedKey(keyManager, pair.encryptionAlias);
+            if (signingKey == null || (pair.encryption != null && encryptionKey == null)) {
+                throw new SSLException("The key manager has no private key for alias '"
+                    + (signingKey == null ? pair.signingAlias : pair.encryptionAlias) + "'");
+            }
+            byte[] signing = pair.signing[0].getEncoded();
+            List<X509Certificate> authorities = pair.issuers();
+            byte[][] encodedAuthorities = new byte[authorities.size()][];
+            for (int i = 0; i < encodedAuthorities.length; i++) {
+                encodedAuthorities[i] = authorities.get(i).getEncoded();
+            }
+            TlsNative.connSetTlcpCertificates(conn, signing, signingKey,
+                pair.encryption == null ? null : pair.encryption[0].getEncoded(), encryptionKey, encodedAuthorities);
+            identities.add(new Identity(pair.certificates(), signing));
+            if (!client) {
+                serverAliases = new LinkedHashSet<>(Arrays.asList(pair.signingAlias, pair.encryptionAlias));
+            }
+        } catch (CertificateException e) {
+            throw new SSLException("Cannot encode the certificates of alias '" + pair.signingAlias + "'", e);
+        } finally {
+            wipe(signingKey);
+            wipe(encryptionKey);
+        }
+    }
+
+    private static void wipe(byte[] key) {
+        if (key != null) {
+            Arrays.fill(key, (byte) 0);
+        }
+    }
+
+    /** Returns the PKCS#8 encoding of a private key, or null if the key manager does not have the key. */
+    private static byte[] encodedKey(X509KeyManager keyManager, String alias) throws SSLException {
+        PrivateKey key = keyManager.getPrivateKey(alias);
+        if (key == null) {
+            return null;
+        }
+        byte[] encoded = key.getEncoded();
+        if (encoded == null || !"PKCS#8".equalsIgnoreCase(key.getFormat())) {
+            throw new SSLException("The private key of alias '" + alias
+                + "' has no PKCS#8 encoding; keys that cannot be exported are not supported");
+        }
+        return encoded;
+    }
+
     private enum IdentityStatus { INSTALLED, RESTRICTED, UNAVAILABLE }
 
     private IdentityStatus installIdentity(X509KeyManager keyManager, String alias, X509Certificate[] chain)
@@ -1511,14 +1687,9 @@ final class HiTlsEngine extends SSLEngine {
             }
             throw new SSLException("Certificate chain of alias '" + alias + "' is restricted", e);
         }
-        PrivateKey key = keyManager.getPrivateKey(alias);
-        if (chain == null || chain.length == 0 || key == null) {
+        byte[] encodedKey = chain == null || chain.length == 0 ? null : encodedKey(keyManager, alias);
+        if (encodedKey == null) {
             return IdentityStatus.UNAVAILABLE;
-        }
-        byte[] encodedKey = key.getEncoded();
-        if (encodedKey == null || !"PKCS#8".equalsIgnoreCase(key.getFormat())) {
-            throw new SSLException("The private key of alias '" + alias
-                + "' has no PKCS#8 encoding; keys that cannot be exported are not supported");
         }
         try {
             byte[][] encodedChain = new byte[chain.length][];
@@ -1541,7 +1712,7 @@ final class HiTlsEngine extends SSLEngine {
             return;
         }
         HiTlsCipherSuite suite = HiTlsCipherSuite.forId(TlsNative.connGetCipherSuite(conn));
-        current.setNegotiated(HiTlsProtocol.name(TlsNative.connGetVersion(conn)),
+        current.setNegotiated(HiTlsProtocol.name(TlsNative.connGetVersion(conn), family),
             suite != null ? suite.name : HiTlsCipherSuite.NULL_SUITE);
     }
 
@@ -1554,7 +1725,11 @@ final class HiTlsEngine extends SSLEngine {
             try {
                 X509Certificate[] chain = decodeChain(derChain);
                 refreshHandshakeSession();
-                checkTrusted(chain);
+                if (tlcp) {
+                    chain = checkTlcpTrusted(chain);
+                } else {
+                    checkTrusted(chain);
+                }
                 if (handshakeSession != null) {
                     handshakeSession.setPeerCertificates(chain);
                 }
@@ -1581,6 +1756,10 @@ final class HiTlsEngine extends SSLEngine {
                 }
                 TlsNative.connClearCertificates(conn);
                 identities.clear();
+                if (tlcp) {
+                    installTlcpIdentity(keyManager, params.clientMode ? peerCertificateAuthorities() : null);
+                    return true;
+                }
                 if (params.clientMode) {
                     installClientIdentity(keyManager, clientSchemes, peerCertificateAuthorities());
                     return true;

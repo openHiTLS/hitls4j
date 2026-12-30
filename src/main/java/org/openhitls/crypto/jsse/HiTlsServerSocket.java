@@ -52,7 +52,7 @@ final class HiTlsServerSocket extends SSLServerSocket {
 
     @Override
     public String[] getSupportedCipherSuites() {
-        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames());
+        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames(context.family));
     }
 
     @Override
@@ -71,7 +71,7 @@ final class HiTlsServerSocket extends SSLServerSocket {
 
     @Override
     public String[] getSupportedProtocols() {
-        return HiTlsProtocol.supported(false);
+        return HiTlsProtocol.supported(context.family);
     }
 
     @Override

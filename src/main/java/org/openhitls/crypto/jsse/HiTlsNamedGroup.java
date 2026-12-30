@@ -53,6 +53,13 @@ final class HiTlsNamedGroup {
     private static final int ONLY_12 = TLS12 | DTLS12;
     private static final int ALL = ONLY_13 | ONLY_12;
 
+    /**
+     * The curve of TLCP and DTLCP. There is no group negotiation in these protocols: it is the
+     * curve of the certificates and of the key exchange. {@value #PROPERTY} is about the choice a
+     * (D)TLS handshake makes and does not apply.
+     */
+    private static final HiTlsNamedGroup TLCP = new HiTlsNamedGroup("curveSM2", ELLIPTIC, 256, 0, true);
+
     private static final List<HiTlsNamedGroup> SUPPORTED;
     private static final Map<String, HiTlsNamedGroup> BY_NAME;
     private static final Set<CryptoPrimitive> AGREEMENT = Collections.singleton(CryptoPrimitive.KEY_AGREEMENT);
@@ -196,6 +203,24 @@ final class HiTlsNamedGroup {
             }
         }
         return allowed.toArray(new String[0]);
+    }
+
+    /** Returns the names of the groups of TLCP and DTLCP. */
+    static String[] tlcpNames() {
+        return new String[] {TLCP.name};
+    }
+
+    /**
+     * Reduces a list to what TLCP can use: the name of its curve, or nothing if the list does not
+     * have it or {@code jdk.tls.disabledAlgorithms} or the constraints rule it out.
+     */
+    static String[] permittedForTlcp(String[] names, AlgorithmConstraints constraints) {
+        boolean listed = false;
+        for (String name : names) {
+            listed |= name != null && key(name).equals(key(TLCP.name));
+        }
+        return listed && TLCP.permittedBy(DisabledAlgorithms.currentParsed())
+            && (constraints == null || TLCP.permittedBy(constraints)) ? tlcpNames() : new String[0];
     }
 
     private boolean permittedBy(DisabledAlgorithms.Parsed policy) {

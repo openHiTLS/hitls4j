@@ -93,6 +93,7 @@ import org.openhitls.crypto.jce.util.ECCurveRegistry;
 final class DisabledAlgorithms {
     private static final String PROPERTY = "jdk.tls.disabledAlgorithms";
     private static final String NAMED_CURVES = "jdk.disabled.namedCurves";
+    private static final String SM3_WITH_SM2_OID = "1.2.156.10197.1.501";
 
     private static final Set<CryptoPrimitive> SIGNATURE_ONLY =
         Collections.singleton(CryptoPrimitive.SIGNATURE);
@@ -558,7 +559,7 @@ final class DisabledAlgorithms {
             // The property names the signature algorithm as a whole, or its pieces: an entry
             // such as MD5withRSA hits the whole name, entries such as MD5, SHA-1 or RSA hit a
             // piece.
-            String signatureAlgorithm = certificate.getSigAlgName();
+            String signatureAlgorithm = signatureName(certificate);
             for (String name : signatureNames(signatureAlgorithm)) {
                 if (current.disablesCertificate(name)) {
                     throw new CertificateException("Certificate signature algorithm is restricted by "
@@ -606,7 +607,7 @@ final class DisabledAlgorithms {
         }
         for (int i = lastUntrusted(chain, anchors); i >= 0; i--) {
             X509Certificate cert = chain[i];
-            String signature = cert.getSigAlgName();
+            String signature = signatureName(cert);
             AlgorithmParameters parameters = signatureParameters(cert);
             PublicKey issuer = i + 1 < chain.length ? chain[i + 1].getPublicKey() : issuerKey(cert, anchors);
             if (!constraints.permits(SIGNATURE_ONLY, signature, parameters)
@@ -650,6 +651,12 @@ final class DisabledAlgorithms {
         } catch (GeneralSecurityException | IOException e) {
             throw new CertificateException("Cannot decode parameters of " + cert.getSigAlgName(), e);
         }
+    }
+
+    /** Returns the JCA name of the algorithm a certificate is signed with. */
+    static String signatureName(X509Certificate certificate) {
+        // JDK 8 has no name for this one and reports the object identifier, JDK 11 spells it SM3WITHSM2.
+        return SM3_WITH_SM2_OID.equals(certificate.getSigAlgOID()) ? "SM3withSM2" : certificate.getSigAlgName();
     }
 
     /**
@@ -728,6 +735,15 @@ final class DisabledAlgorithms {
         }
         String rest = suiteName.substring("TLS_".length());
         List<String> components = new ArrayList<>();
+        int sm4 = rest.indexOf("_SM4_");
+        if (sm4 > 0 && rest.endsWith("_SM3")) {
+            // TLCP: key exchange, cipher and hash, authenticated with SM2 in every suite.
+            String cipher = rest.substring(sm4 + 1, rest.length() - "_SM3".length());
+            addComponents(components, KEY_EXCHANGES, rest.substring(0, sm4));
+            components.addAll(Arrays.asList("SM4", cipher.substring("SM4_".length()), "NoPadding", cipher));
+            addComponents(components, HASHES, "SM3");
+            return components;
+        }
         int with = rest.indexOf("_WITH_");
         if (with >= 0) {
             addComponents(components, KEY_EXCHANGES, rest.substring(0, with));
@@ -783,6 +799,9 @@ final class DisabledAlgorithms {
         {"ECDH_RSA", "ECDH", "RSA", "ECDH_RSA"},
         {"ECDH_ECDSA", "ECDH", "ECDSA", "ECDH_ECDSA"},
         {"ECDH_anon", "ANON", "ECDH", "ECDH_ANON"},
+        // TLCP
+        {"ECC", "ECC", "SM2"},
+        {"ECDHE", "ECDHE", "SM2"},
     };
 
     /** Names for the record MAC and PRF hashes. */
@@ -790,6 +809,7 @@ final class DisabledAlgorithms {
         {"SHA384", "SHA384", "SHA-384", "HmacSHA384"},
         {"SHA256", "SHA256", "SHA-256", "HmacSHA256"},
         {"SHA", "SHA1", "SHA-1", "HmacSHA1"},
+        {"SM3", "SM3", "HmacSM3"},
     };
 
     /** Builds one {@link Parsed} while the entries are read. */

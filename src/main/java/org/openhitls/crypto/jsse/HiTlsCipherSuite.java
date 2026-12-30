@@ -34,7 +34,7 @@ final class HiTlsCipherSuite {
 
     /**
      * Largest CBC padding the stack emits. openHiTLS pads only to the cipher block boundary
-     * (rec_crypto_cbc.c, RecConnGetCbcPaddingLen), so for the 16-byte AES block here the padding
+     * (rec_crypto_cbc.c, RecConnGetCbcPaddingLen), so for the 16-byte AES and SM4 blocks the padding
      * is at most 15 bytes plus the 1-byte padding_length field. This feeds {@link #maxOverhead},
      * the sending-side capacity check of the engine; counting the receiver-side 255-byte limit of
      * RFC 5246 here makes wrap() demand room no record the stack ever emits needs, which a
@@ -42,18 +42,20 @@ final class HiTlsCipherSuite {
      */
     private static final int MAX_CBC_PADDING = 16;
 
-    private static final List<HiTlsCipherSuite> SUPPORTED;
-    private static final Set<String> KNOWN_NAMES;
+    /** The suites of TLS and DTLS. */
+    private static final Suites TLS;
+    /** The suites of TLCP and DTLCP. */
+    private static final Suites TLCP;
     private static final Map<String, HiTlsCipherSuite> BY_NAME;
     private static final Map<Integer, HiTlsCipherSuite> BY_ID;
-    private static final String[] SUPPORTED_NAMES;
-    private static final String[] DEFAULT_NAMES;
 
     final int id;
     final String name;
     /** Whether this is a TLS 1.3 / DTLS 1.3 suite. */
     final boolean tls13;
     final boolean enabledByDefault;
+    /** Whether the suite needs the encryption certificate of the client: the ECDHE suites of TLCP. */
+    final boolean clientPair;
     /** Key exchange name handed to {@code X509TrustManager.checkServerTrusted} as authType. */
     final String authType;
     /** Smallest number of bytes a record adds to its plaintext, not counting the record header. */
@@ -107,10 +109,42 @@ final class HiTlsCipherSuite {
             {0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA", false},
             {0x002F, "TLS_RSA_WITH_AES_128_CBC_SHA", false},
         };
-        List<HiTlsCipherSuite> supported = new ArrayList<>();
-        Set<String> known = new HashSet<>();
+        // CBC is on by default here: peers that implement GM/T 0024-2014, the predecessor of TLCP,
+        // know no other mode. The ECDHE suites agree on a key with the encryption certificates of
+        // both sides, so they fail with every client that has none. An application has to ask for them.
+        Object[][] tlcpTable = {
+            {0xE053, "TLS_ECC_SM4_GCM_SM3", true},
+            {0xE013, "TLS_ECC_SM4_CBC_SM3", true},
+            {0xE051, "TLS_ECDHE_SM4_GCM_SM3", false},
+            {0xE011, "TLS_ECDHE_SM4_CBC_SM3", false},
+        };
         Map<String, HiTlsCipherSuite> byName = new HashMap<>();
         Map<Integer, HiTlsCipherSuite> byId = new HashMap<>();
+        TLS = load(table, false, byName, byId);
+        TLCP = load(tlcpTable, true, byName, byId);
+        BY_NAME = Collections.unmodifiableMap(byName);
+        BY_ID = Collections.unmodifiableMap(byId);
+    }
+
+    /** What the loaded openHiTLS build provides of a table of suites. */
+    private static final class Suites {
+        final List<HiTlsCipherSuite> supported;
+        final Set<String> knownNames;
+        final String[] supportedNames;
+        final String[] defaultNames;
+
+        Suites(List<HiTlsCipherSuite> supported, Set<String> knownNames, List<String> names, List<String> defaults) {
+            this.supported = Collections.unmodifiableList(supported);
+            this.knownNames = Collections.unmodifiableSet(knownNames);
+            this.supportedNames = names.toArray(new String[0]);
+            this.defaultNames = defaults.toArray(new String[0]);
+        }
+    }
+
+    private static Suites load(Object[][] table, boolean tlcp, Map<String, HiTlsCipherSuite> byName,
+            Map<Integer, HiTlsCipherSuite> byId) {
+        List<HiTlsCipherSuite> supported = new ArrayList<>();
+        Set<String> known = new HashSet<>();
         List<String> names = new ArrayList<>();
         List<String> defaults = new ArrayList<>();
         for (Object[] row : table) {
@@ -124,7 +158,7 @@ final class HiTlsCipherSuite {
             if (name.startsWith("TLS_DHE_") || name.startsWith("TLS_RSA_WITH_")) {
                 continue;
             }
-            HiTlsCipherSuite suite = new HiTlsCipherSuite(id, name, (Boolean) row[2]);
+            HiTlsCipherSuite suite = new HiTlsCipherSuite(id, name, tlcp, (Boolean) row[2]);
             supported.add(suite);
             byName.put(suite.name, suite);
             byId.put(suite.id, suite);
@@ -133,21 +167,22 @@ final class HiTlsCipherSuite {
                 defaults.add(suite.name);
             }
         }
-        SUPPORTED = Collections.unmodifiableList(supported);
-        KNOWN_NAMES = Collections.unmodifiableSet(known);
-        BY_NAME = Collections.unmodifiableMap(byName);
-        BY_ID = Collections.unmodifiableMap(byId);
-        SUPPORTED_NAMES = names.toArray(new String[0]);
-        DEFAULT_NAMES = defaults.toArray(new String[0]);
+        return new Suites(supported, known, names, defaults);
     }
 
-    private HiTlsCipherSuite(int id, String name, boolean enabledByDefault) {
+    private static Suites suites(HiTlsFamily family) {
+        return family.tlcp ? TLCP : TLS;
+    }
+
+    private HiTlsCipherSuite(int id, String name, boolean tlcp, boolean enabledByDefault) {
         this.id = id;
         this.name = name;
         this.enabledByDefault = enabledByDefault;
         int with = name.indexOf("_WITH_");
-        this.tls13 = with < 0;
-        this.authType = tls13 ? "UNKNOWN" : name.substring("TLS_".length(), with);
+        this.tls13 = with < 0 && !tlcp;
+        this.clientPair = tlcp && name.startsWith("TLS_ECDHE_");
+        // The JDK's trust manager knows no name for the key exchanges of TLCP.
+        this.authType = with < 0 ? "UNKNOWN" : name.substring("TLS_".length(), with);
 
         int tag = 16;
         if (tls13) {
@@ -155,7 +190,7 @@ final class HiTlsCipherSuite {
             this.minOverhead = 1 + tag;
             this.maxOverhead = 1 + tag;
         } else if (name.contains("_CBC_")) {
-            int mac = name.endsWith("_SHA384") ? 48 : name.endsWith("_SHA256") ? 32 : 20;
+            int mac = name.endsWith("_SHA384") ? 48 : name.endsWith("_SHA256") || tlcp ? 32 : 20;
             // explicit IV + MAC + padding
             this.minOverhead = 16 + mac + 1;
             this.maxOverhead = 16 + mac + MAX_CBC_PADDING;
@@ -169,16 +204,17 @@ final class HiTlsCipherSuite {
         }
     }
 
+    /** Returns the suites of TLS and DTLS. */
     static List<HiTlsCipherSuite> supported() {
-        return SUPPORTED;
+        return TLS.supported;
     }
 
-    static String[] supportedNames() {
-        return SUPPORTED_NAMES.clone();
+    static String[] supportedNames(HiTlsFamily family) {
+        return suites(family).supportedNames.clone();
     }
 
-    static String[] defaultNames() {
-        return DEFAULT_NAMES.clone();
+    static String[] defaultNames(HiTlsFamily family) {
+        return suites(family).defaultNames.clone();
     }
 
     /** Returns the suite with the given standard name, or {@code null}. */
@@ -194,15 +230,16 @@ final class HiTlsCipherSuite {
     /**
      * Checks a list handed to {@code setEnabledCipherSuites} and returns a private copy.
      *
-     * @throws IllegalArgumentException if the list or an entry is null or names an unknown suite
+     * @throws IllegalArgumentException if the list or an entry is null or names a suite the
+     *         family does not know
      */
-    static String[] validate(String[] names) {
+    static String[] validate(String[] names, HiTlsFamily family) {
         if (names == null) {
             throw new IllegalArgumentException("Cipher suites must not be null");
         }
         String[] copy = names.clone();
         for (String name : copy) {
-            if (name == null || !KNOWN_NAMES.contains(name)) {
+            if (name == null || !suites(family).knownNames.contains(name)) {
                 throw new IllegalArgumentException("Unsupported cipher suite: " + name);
             }
         }

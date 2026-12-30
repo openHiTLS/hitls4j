@@ -31,14 +31,14 @@ import javax.net.ssl.SSLParameters;
  * the owner serializes access.
  */
 final class SSLParametersImpl implements Cloneable {
-    /** Largest datagram a DTLS connection produces unless the application says otherwise. */
+    /** Largest datagram a DTLS or DTLCP connection produces unless the application says otherwise. */
     static final int DEFAULT_MAXIMUM_PACKET_SIZE = 1472;
     /** Smallest datagram size openHiTLS accepts. */
     static final int MINIMUM_PACKET_SIZE = 208;
 
     private static final String[] NO_PROTOCOLS = new String[0];
 
-    final boolean dtls;
+    final HiTlsFamily family;
     String[] enabledProtocols;
     String[] enabledCipherSuites;
     boolean clientMode;
@@ -57,16 +57,17 @@ final class SSLParametersImpl implements Cloneable {
     /** Key exchange groups by their standard names, the most preferred first. */
     String[] namedGroups;
 
-    SSLParametersImpl(boolean dtls, String[] enabledProtocols, String[] enabledCipherSuites) {
-        this.dtls = dtls;
+    SSLParametersImpl(HiTlsFamily family, String[] enabledProtocols, String[] enabledCipherSuites) {
+        this.family = family;
         this.enabledProtocols = DisabledAlgorithms.withoutDisabled(enabledProtocols);
         this.enabledCipherSuites = DisabledAlgorithms.withoutDisabledSuites(enabledCipherSuites);
         this.maximumPacketSize = defaultPacketSize();
-        this.namedGroups = HiTlsNamedGroup.defaultNames(dtls);
+        this.namedGroups = family.tlcp ? HiTlsNamedGroup.permittedForTlcp(HiTlsNamedGroup.tlcpNames(), null)
+            : HiTlsNamedGroup.defaultNames(family.datagram);
     }
 
     private int defaultPacketSize() {
-        return dtls ? DEFAULT_MAXIMUM_PACKET_SIZE : HiTlsSession.TLS_PACKET_BUFFER_SIZE;
+        return family.datagram ? DEFAULT_MAXIMUM_PACKET_SIZE : HiTlsSession.TLS_PACKET_BUFFER_SIZE;
     }
 
     @Override
@@ -91,11 +92,11 @@ final class SSLParametersImpl implements Cloneable {
         // What is checked first is the stack's own list, so an unknown name is reported; a name
         // the security property rules out is then dropped, as one the stack does not support
         // would be.
-        return DisabledAlgorithms.withoutDisabled(HiTlsProtocol.validate(protocols, dtls));
+        return DisabledAlgorithms.withoutDisabled(HiTlsProtocol.validate(protocols, family));
     }
 
     void setEnabledCipherSuites(String[] suites) {
-        enabledCipherSuites = HiTlsCipherSuite.validate(suites);
+        enabledCipherSuites = HiTlsCipherSuite.validate(suites, family);
     }
 
     void setNeedClientAuth(boolean need) {
@@ -135,7 +136,7 @@ final class SSLParametersImpl implements Cloneable {
         params.setUseCipherSuitesOrder(useCipherSuitesOrder);
         PlatformApi.setApplicationProtocols(params, applicationProtocols.clone());
         PlatformApi.setMaximumPacketSize(params, maximumPacketSize);
-        if (dtls) {
+        if (family.datagram) {
             PlatformApi.setEnableRetransmissions(params, enableRetransmissions);
         }
         PlatformApi.setNamedGroups(params, namedGroups.clone());
@@ -146,7 +147,7 @@ final class SSLParametersImpl implements Cloneable {
     void apply(SSLParameters params) {
         String[] suites = params.getCipherSuites();
         if (suites != null) {
-            suites = HiTlsCipherSuite.validate(suites);
+            suites = HiTlsCipherSuite.validate(suites, family);
         }
         String[] protocols = params.getProtocols();
         if (protocols != null) {
@@ -172,7 +173,7 @@ final class SSLParametersImpl implements Cloneable {
         int packetSize = PlatformApi.getMaximumPacketSize(params);
         packetSize = packetSize == 0 ? defaultPacketSize() : packetSize;
         boolean retransmissions = enableRetransmissions;
-        if (dtls) {
+        if (family.datagram) {
             retransmissions = PlatformApi.getEnableRetransmissions(params);
             packetSize = Math.max(packetSize, MINIMUM_PACKET_SIZE);
         }
@@ -208,7 +209,8 @@ final class SSLParametersImpl implements Cloneable {
 
     /** Enables the groups of {@code groups} that are supported, in the given order. */
     void setNamedGroups(String[] groups) {
-        namedGroups = HiTlsNamedGroup.select(groups, dtls);
+        namedGroups = family.tlcp ? HiTlsNamedGroup.permittedForTlcp(groups, null)
+            : HiTlsNamedGroup.select(groups, family.datagram);
     }
 
     private static String[] validateApplicationProtocols(String[] protocols) {

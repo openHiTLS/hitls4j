@@ -553,24 +553,24 @@ final class TestPki {
         return length;
     }
 
-    private static byte[] extension(String oid, boolean critical, byte[] value) {
+    static byte[] extension(String oid, boolean critical, byte[] value) {
         return critical ? seq(oid(oid), der(0x01, new byte[] {(byte) 0xff}), der(0x04, value))
             : seq(oid(oid), der(0x04, value));
     }
 
-    private static byte[] name(String commonName) {
+    static byte[] name(String commonName) {
         return seq(
             der(0x31, seq(oid("2.5.4.10"), der(0x0c, "hitls4j".getBytes(StandardCharsets.UTF_8)))),
             der(0x31, seq(oid("2.5.4.3"), der(0x0c, commonName.getBytes(StandardCharsets.UTF_8)))));
     }
 
-    private static byte[] utcTime(long millis) {
+    static byte[] utcTime(long millis) {
         SimpleDateFormat format = new SimpleDateFormat("yyMMddHHmmss'Z'");
         format.setTimeZone(TimeZone.getTimeZone("UTC"));
         return der(0x17, format.format(new Date(millis)).getBytes(StandardCharsets.US_ASCII));
     }
 
-    private static byte[] oid(String dotted) {
+    static byte[] oid(String dotted) {
         String[] parts = dotted.split("\\.");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(Integer.parseInt(parts[0]) * 40 + Integer.parseInt(parts[1]));
@@ -588,7 +588,7 @@ final class TestPki {
         return der(0x06, out.toByteArray());
     }
 
-    private static byte[] seq(byte[]... parts) {
+    static byte[] seq(byte[]... parts) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] part : parts) {
             out.write(part, 0, part.length);
@@ -596,7 +596,7 @@ final class TestPki {
         return der(0x30, out.toByteArray());
     }
 
-    private static byte[] der(int tag, byte[] content) {
+    static byte[] der(int tag, byte[] content) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(tag);
         int length = content.length;

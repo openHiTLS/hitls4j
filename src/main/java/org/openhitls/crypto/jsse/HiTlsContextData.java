@@ -20,37 +20,38 @@ import javax.net.ssl.X509TrustManager;
 
 /** What an initialized {@code SSLContext} shares with its engines and sockets. */
 final class HiTlsContextData {
-    final boolean dtls;
+    final HiTlsFamily family;
     final X509KeyManager keyManager;
     final X509TrustManager trustManager;
     final HiTlsSessionContext clientSessionContext;
     final HiTlsSessionContext serverSessionContext;
     private final String[] defaultProtocols;
 
-    HiTlsContextData(boolean dtls, String[] defaultProtocols, X509KeyManager keyManager,
+    HiTlsContextData(HiTlsFamily family, String[] defaultProtocols, X509KeyManager keyManager,
             X509TrustManager trustManager) {
-        this.dtls = dtls;
+        this.family = family;
         this.defaultProtocols = defaultProtocols.clone();
         this.keyManager = keyManager;
         this.trustManager = trustManager;
-        this.clientSessionContext = new HiTlsSessionContext(dtls, false);
-        this.serverSessionContext = new HiTlsSessionContext(dtls, true);
+        this.clientSessionContext = new HiTlsSessionContext(family, false);
+        this.serverSessionContext = new HiTlsSessionContext(family, true);
     }
 
     /** Returns a fresh parameter set with the defaults of this context. */
     SSLParametersImpl newParameters() {
-        return new SSLParametersImpl(dtls, defaultProtocols, HiTlsCipherSuite.defaultNames());
+        return new SSLParametersImpl(family, defaultProtocols, HiTlsCipherSuite.defaultNames(family));
     }
 
     /** Returns a parameter set with everything the context supports enabled. */
     SSLParametersImpl supportedParameters() {
-        SSLParametersImpl params = new SSLParametersImpl(dtls, HiTlsProtocol.supported(dtls),
-            HiTlsCipherSuite.supportedNames());
+        String[] suites = HiTlsCipherSuite.supportedNames(family);
+        SSLParametersImpl params = new SSLParametersImpl(family, HiTlsProtocol.supported(family), suites);
         // getSupportedSSLParameters reports what the provider can do: a disabled protocol or
         // named group stays listed, but a disabled cipher suite does not, as in SunJSSE.
-        params.enabledProtocols = HiTlsProtocol.supported(dtls);
-        params.enabledCipherSuites = DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames());
-        params.namedGroups = HiTlsNamedGroup.supportedNames(dtls);
+        params.enabledProtocols = HiTlsProtocol.supported(family);
+        params.enabledCipherSuites = DisabledAlgorithms.withoutDisabledSuites(suites);
+        params.namedGroups = family.tlcp ? HiTlsNamedGroup.tlcpNames()
+            : HiTlsNamedGroup.supportedNames(family.datagram);
         return params;
     }
 }

@@ -242,7 +242,7 @@ public class HiTlsNamedGroupsTest extends BaseTest {
 
     private static void checkGroups(String rules, String... expected) {
         DisabledAlgorithms.parsedForTest(DisabledAlgorithms.parse(rules));
-        SSLParametersImpl params = new SSLParametersImpl(false, new String[0], new String[0]);
+        SSLParametersImpl params = new SSLParametersImpl(HiTlsFamily.TLS, new String[0], new String[0]);
         params.setNamedGroups(new String[] {X25519_MLKEM768, "x25519", " secp256r1 ", "secp384r1", "SecP256r1MLKEM768",
             "SecP384r1MLKEM1024", "brainpoolP256r1", "curveSM2", "ffdhe2048", "ffdhe3072"});
         List<String> supported = Arrays.asList(HiTlsNamedGroup.supportedNames(false));

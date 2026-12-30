@@ -30,6 +30,8 @@ extern "C" {
 #define org_openhitls_crypto_core_TlsNative_VERSION_DTLS12 65277L
 #undef org_openhitls_crypto_core_TlsNative_VERSION_DTLS13
 #define org_openhitls_crypto_core_TlsNative_VERSION_DTLS13 65276L
+#undef org_openhitls_crypto_core_TlsNative_VERSION_TLCP11
+#define org_openhitls_crypto_core_TlsNative_VERSION_TLCP11 257L
 #undef org_openhitls_crypto_core_TlsNative_STATUS_OK
 #define org_openhitls_crypto_core_TlsNative_STATUS_OK 0L
 #undef org_openhitls_crypto_core_TlsNative_STATUS_WANT_READ
@@ -91,10 +93,10 @@ JNIEXPORT jboolean JNICALL Java_org_openhitls_crypto_core_TlsNative_namedGroupAv
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    configNew
- * Signature: (ZZ)J
+ * Signature: (ZZZ)J
  */
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_configNew
-  (JNIEnv *, jclass, jboolean, jboolean);
+  (JNIEnv *, jclass, jboolean, jboolean, jboolean);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
@@ -115,10 +117,10 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_configSetSession
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
  * Method:    connNew
- * Signature: (JZZZ)J
+ * Signature: (JZZZZ)J
  */
 JNIEXPORT jlong JNICALL Java_org_openhitls_crypto_core_TlsNative_connNew
-  (JNIEnv *, jclass, jlong, jboolean, jboolean, jboolean);
+  (JNIEnv *, jclass, jlong, jboolean, jboolean, jboolean, jboolean);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative
@@ -247,6 +249,14 @@ JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetPeerAddre
  */
 JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetCertificate
   (JNIEnv *, jclass, jlong, jobjectArray, jbyteArray);
+
+/*
+ * Class:     org_openhitls_crypto_core_TlsNative
+ * Method:    connSetTlcpCertificates
+ * Signature: (J[B[B[B[B[[B)V
+ */
+JNIEXPORT void JNICALL Java_org_openhitls_crypto_core_TlsNative_connSetTlcpCertificates
+  (JNIEnv *, jclass, jlong, jbyteArray, jbyteArray, jbyteArray, jbyteArray, jobjectArray);
 
 /*
  * Class:     org_openhitls_crypto_core_TlsNative

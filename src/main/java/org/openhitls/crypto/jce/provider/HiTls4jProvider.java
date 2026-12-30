@@ -214,6 +214,9 @@ public final class HiTls4jProvider extends Provider {
         put("Signature.SHA384withECDSA", "org.openhitls.crypto.jce.signer.ECDSASigner$SHA384withECDSA");
         put("Signature.SHA512withECDSA", "org.openhitls.crypto.jce.signer.ECDSASigner$SHA512withECDSA");
         put("Signature.SM3withSM2", "org.openhitls.crypto.jce.signer.ECDSASigner$SM3withSM2");
+        // The JDK asks for the signature of an SM2 certificate by its object identifier.
+        put("Alg.Alias.Signature.1.2.156.10197.1.501", "SM3withSM2");
+        put("Alg.Alias.Signature.OID.1.2.156.10197.1.501", "SM3withSM2");
 
         // Register supported curves
         put("Alg.Alias.Curve.P-256", "secp256r1");
@@ -298,13 +301,17 @@ public final class HiTls4jProvider extends Provider {
         put("Alg.Alias.KeyFactory.XMSS^MT", "XMSSMT");
         put("Alg.Alias.AlgorithmParameters.XMSS^MT", "XMSSMT");
 
-        // JSSE: TLS 1.2/1.3 and DTLS 1.2/1.3 on top of the openHiTLS protocol stack
+        // JSSE: TLS 1.2/1.3, DTLS 1.2/1.3, TLCP 1.1 and DTLCP 1.1 on top of the openHiTLS protocol stack
         put("SSLContext.TLS", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLS");
         put("SSLContext.TLSv1.2", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLSv12");
         put("SSLContext.TLSv1.3", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLSv13");
         put("SSLContext.DTLS", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLS");
         put("SSLContext.DTLSv1.2", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLSv12");
         put("SSLContext.DTLSv1.3", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLSv13");
+        put("SSLContext.TLCP", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLCP");
+        put("SSLContext.TLCPv1.1", "org.openhitls.crypto.jsse.HiTlsContextSpi$TLCP");
+        put("SSLContext.DTLCP", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLCP");
+        put("SSLContext.DTLCPv1.1", "org.openhitls.crypto.jsse.HiTlsContextSpi$DTLCP");
         put("SSLContext.Default", "org.openhitls.crypto.jsse.HiTlsContextSpi$Default");
     }
 

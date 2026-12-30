@@ -37,12 +37,12 @@ final class HiTlsSocketFactory extends SSLSocketFactory {
 
     @Override
     public String[] getDefaultCipherSuites() {
-        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.defaultNames());
+        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.defaultNames(context.family));
     }
 
     @Override
     public String[] getSupportedCipherSuites() {
-        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames());
+        return DisabledAlgorithms.withoutDisabledSuites(HiTlsCipherSuite.supportedNames(context.family));
     }
 
     @Override
