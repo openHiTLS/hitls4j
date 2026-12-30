@@ -498,9 +498,9 @@ public class HiTlsTlcpEngineTest extends BaseTest {
         return TlcpPki.issue(TlcpPki.intermediate(), "localhost", keyPair, keyUsage, true).leaf();
     }
 
-    /** Runs a client that trusts everybody up to the Certificate message of a server and returns how it failed. */
-    private static SSLException afterServerCertificates(X509Certificate... certificates) throws Exception {
-        SSLEngine client = TestPki.hitlsContext("TLCP", null, new TrustManager[] {new X509TrustManager() {
+    /** Trusts everybody, so that only the provider and the stack are left to object. */
+    private static TrustManager[] trustEverybody() {
+        return new TrustManager[] {new X509TrustManager() {
             @Override
             public void checkClientTrusted(X509Certificate[] chain, String authType) {
             }
@@ -513,16 +513,11 @@ public class HiTlsTlcpEngineTest extends BaseTest {
             public X509Certificate[] getAcceptedIssuers() {
                 return new X509Certificate[0];
             }
-        }}).createSSLEngine();
-        client.setUseClientMode(true);
-        client.beginHandshake();
-        assertTrue(drain(client) > 0);
-        ByteArrayOutputStream hello = new ByteArrayOutputStream();
-        hello.write(new byte[] {1, 1});
-        hello.write(random(32, 2));
-        // no session, TLS_ECC_SM4_GCM_SM3, null compression
-        hello.write(new byte[] {0, (byte) 0xe0, 0x53, 0});
-        feed(client, handshakeRecord(2, hello.toByteArray()));
+        }};
+    }
+
+    /** Hands an engine a Certificate message and returns how it failed, or null if it did not. */
+    private static SSLException sendCertificates(SSLEngine engine, X509Certificate... certificates) throws Exception {
         ByteArrayOutputStream list = new ByteArrayOutputStream();
         for (X509Certificate certificate : certificates) {
             if (certificate != null) {
@@ -535,12 +530,85 @@ public class HiTlsTlcpEngineTest extends BaseTest {
         message.write(new byte[] {0, (byte) (list.size() >> 8), (byte) list.size()});
         message.write(list.toByteArray());
         try {
-            feed(client, handshakeRecord(11, message.toByteArray()));
+            feed(engine, handshakeRecord(11, message.toByteArray()));
         } catch (SSLException e) {
-            assertTrue("an alert is left for the server", drain(client) > 0);
+            assertTrue("an alert is left for the peer", drain(engine) > 0);
             return e;
         }
         return null;
+    }
+
+    /** Runs a server up to the Certificate message of a client and returns how it failed. */
+    private static SSLException afterClientCertificates(int suite, X509Certificate... certificates) throws Exception {
+        SSLEngine server = TestPki.hitlsContext("TLCP", TestPki.keyManagers(TlcpPki.server().both()),
+            trustEverybody()).createSSLEngine();
+        server.setUseClientMode(false);
+        server.setEnabledCipherSuites(server.getSupportedCipherSuites());
+        server.setNeedClientAuth(true);
+        server.beginHandshake();
+        ByteArrayOutputStream hello = new ByteArrayOutputStream();
+        hello.write(new byte[] {1, 1});
+        hello.write(random(32, 3));
+        // no session, one suite, null compression
+        hello.write(new byte[] {0, 0, 2, (byte) (suite >> 8), (byte) suite, 1, 0});
+        feed(server, handshakeRecord(1, hello.toByteArray()));
+        assertTrue("the flight up to ServerHelloDone", drain(server) > 500);
+        return sendCertificates(server, certificates);
+    }
+
+    /** Runs a client up to the Certificate message of a server and returns how it failed. */
+    private static SSLException afterServerCertificates(X509Certificate... certificates) throws Exception {
+        SSLEngine client = TestPki.hitlsContext("TLCP", null, trustEverybody()).createSSLEngine();
+        client.setUseClientMode(true);
+        client.beginHandshake();
+        assertTrue(drain(client) > 0);
+        ByteArrayOutputStream hello = new ByteArrayOutputStream();
+        hello.write(new byte[] {1, 1});
+        hello.write(random(32, 2));
+        // no session, TLS_ECC_SM4_GCM_SM3, null compression
+        hello.write(new byte[] {0, (byte) 0xe0, 0x53, 0});
+        feed(client, handshakeRecord(2, hello.toByteArray()));
+        return sendCertificates(client, certificates);
+    }
+
+    /**
+     * The same for a client, at a server that trusts everybody. Above all, an encryption certificate
+     * must not authenticate anybody: others than its owner may hold a copy of that key.
+     */
+    @Test
+    public void unsuitableCertificatesOfTheClientAreRejected() throws Exception {
+        final int ecc = 0xe053;
+        final int ecdhe = 0xe051;
+        KeyPair shared = TlcpPki.generateKeyPair();
+        KeyPair p256 = TestPki.generateKeyPair(TestPki.EC);
+        X509Certificate signing = TlcpPki.client().signing.leaf();
+        X509Certificate encryption = TlcpPki.client().encryption.leaf();
+        // The stack sees to the signing certificate by itself.
+        X509Certificate[] signers = {encryption, certificate(shared, TlcpPki.NO_KEY_USAGE),
+            certificate(p256, TlcpPki.SIGN),
+            certificate(TestPki.generateKeyPair(TestPki.RSA), TlcpPki.SIGN)};
+        for (int suite : new int[] {ecc, ecdhe}) {
+            for (X509Certificate signer : signers) {
+                assertNotNull(afterClientCertificates(suite, signer, null));
+                assertNotNull(afterClientCertificates(suite, signer, encryption));
+            }
+            assertNotNull(afterClientCertificates(suite, encryption, signing));
+            assertNull("the pair is in order", afterClientCertificates(suite, signing, encryption));
+        }
+
+        Object[][] pairs = {
+            {"have the same key", certificate(shared, TlcpPki.SIGN), certificate(shared, TlcpPki.ENCRYPT)},
+            {"encryption certificate of the peer has no SM2 key", signing, certificate(p256, TlcpPki.ENCRYPT)},
+            {"", signing, null},
+        };
+        for (Object[] row : pairs) {
+            X509Certificate first = (X509Certificate) row[1];
+            X509Certificate second = (X509Certificate) row[2];
+            SSLException failure = afterClientCertificates(ecdhe, first, second);
+            assertNotNull(row[0].toString(), failure);
+            assertTrue(failure.getMessage(), failure.getMessage().contains(row[0].toString()));
+            assertNull("an ECC suite has no use for the second one", afterClientCertificates(ecc, first, second));
+        }
     }
 
     @Test
